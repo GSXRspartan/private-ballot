@@ -292,90 +292,37 @@ an independent break, but the threat model claimed otherwise (now corrected).
 
 ### Read-only inspection
 
-`deploy/staging/audit-2026-12-inspect.sql` contains four `SELECT`-only queries:
+`deploy/staging/audit-2026-12-inspect.sql` contains five `SELECT`-only queries
+(Q1 capability/election ownership mismatches, Q2 partial or inconsistent
+freezes, Q3 draft/import overlaps, Q4 schema version, Q5 provenance inventory).
+It is tied to the backend by a test that builds a SQLite database through the
+real code paths and asserts exactly which elections each query flags (see
+`PR2_INDEPENDENT_REVIEW_2026-12.md` §3.4). **It has not been, and must not be,
+run from this cloud environment against staging or production data.**
 
-| Query | Finds |
-|---|---|
-| Q1 | Capabilities on persisted elections that were not opened from that capability's frozen draft (candidate squats) |
-| Q2 | Partial or inconsistent freezes |
-| Q3 | Draft/import id overlaps without a capability (informational) |
-| Q4 | Schema version |
+> **Correction (second review).** An earlier version of this section told
+> operators to open the verified backup in place with `mode=ro`. That creates
+> `-shm`/`-wal` sidecars next to the backup. The correct procedure uses a
+> private, read-only copy with `immutable=1`; it is in the SQL file header and in
+> `STAGING_DEPLOYMENT_PLAN_2026-12.md` §3.
 
-It was tested here only against a synthetic database created by the backend's
-own migrations. It flagged a seeded squat and a seeded partial freeze, ignored
-a legitimate election, and the file's SHA-256 was unchanged afterwards. **It
-has not been, and must not be, run from this cloud environment against
-staging or production data.**
+### Binary provenance, staging deployment, rollback
 
-Operator procedure:
-1. Take a backup with `deploy/staging/backup.sh`.
-2. Verify it with `restore-verify.sh`.
-3. Run the query against the **verified backup copy**, opened read-only:
+Superseded by `docs/security/STAGING_DEPLOYMENT_PLAN_2026-12.md`, which uses the
+repository's real paths and scripts, adds the mandatory pre-deploy organizer
+binding check, existing-data dispositions, smoke tests and the rollback
+procedure. Key points kept here for context:
 
-   ```text
-   sqlite3 -readonly "file:/path/to/verified-backup.sqlite3?mode=ro" \
-     < deploy/staging/audit-2026-12-inspect.sql
-   ```
-
-Any Q1/Q2 row needs human review before any data change. No automated
-deletion is provided.
-
-### Binary provenance
-
-* Build on the trusted build host from the reviewed commit:
-  `cargo build --release --locked -p tari-cc-private-ballot-hosted --bin private-ballot-hosted`.
-* Record:
-  * the commit id;
-  * `rustc -Vv` (expected 1.97.1, `8bab26f4f`);
-  * `sha256sum Cargo.lock` — reference value from this commit's tree: `702facad…580bbf`;
-  * the SHA-256 of the produced binary.
-* A reference build in this container produced `beba2b17…705b4a` (9,139,800
-  bytes). Rust binaries embed build paths, so a build elsewhere is not
-  expected to match. The operator's own hash is the deployment record.
-* Keep the currently deployed staging binary (recorded as `a23cef08…` in
-  `STAGING_RECOVERY_QUALIFICATION.md`) for rollback.
-
-### Staging deployment and rollback (human operator; not performed)
-
-1. Take a backup, run `restore-verify.sh`, run the read-only inspection on the
-   verified copy, and resolve any Q1/Q2 rows.
-2. Optional: run the isolated restore drill from
-   `STAGING_RECOVERY_QUALIFICATION.md` with the new binary on alternate
-   loopback ports. Compare `status`, finalized `results`, `archive`,
-   `public-package` and `anchor-payload` hashes with the live baseline; they
-   must be identical, since no format changed.
-3. Stop the service, install the new binary with its recorded hash, start the
-   service, and check `/health` and `/api/v1/status` through the Worker.
-4. Smoke tests (synthetic staging elections only):
-   * a fresh self-service election is created (201);
-   * creating with the id of an existing imported election returns 409;
-   * an undecodable ballot returns 422 quickly (latency should not grow with
-     ballot count);
-   * an existing self-service organizer can read its election;
-   * enrollment then freeze, with enrollment refused afterwards (409);
-   * a finalized election's archive hash is unchanged from before the deploy;
-   * `scripts/verify-deployed-headers.mjs` passes, with no change to the
-     Universe iframe headers.
-5. **Rollback:**
-   * stop the service;
-   * restore the previous binary (verify its hash) and start it;
-   * no database restore is needed unless a data change was made;
-   * if one was, restore the pre-deploy backup with the documented procedure.
+* No schema change; `schema_version` stays `7`; rollback is a binary swap.
+* Builds are made by the operator from the reviewed commit; commits are unsigned, so the SHA comparison against the PR is the provenance check; CI produces no release artifact.
+* Behaviour changes operators may notice are listed under "Compatibility" above.
 
 ### Disclosure review (public repository)
 
-The repository is public. The first-round audit commit (`463ae66`) and report
-are already published on branch `ccr-6b821aab-1c1idz`, and include:
-* AUDIT-01 root cause and endpoint;
-* the AUDIT-03 junk-request cost model;
-* the AUDIT-04 lockout mechanism (still open);
-* the AUDIT-07 registry-substitution idea.
-
-History was not rewritten. In this round the report was revised to remove
-reproduction-level prose for open findings and to point to the regression
-tests instead. The tests are required to review the patches and remain. The
-deployed staging backend stays exposed to AUDIT-01/03 until the fix is
-deployed, so deployment priority is high.
+Moved and expanded in `PR2_INDEPENDENT_REVIEW_2026-12.md` §8 (including that
+`SECURITY.md` still has its pre-publication placeholder and private
+vulnerability reporting is disabled). History was not rewritten and no evidence
+was deleted.
 
 ---
 
@@ -384,10 +331,10 @@ deployed, so deployment priority is high.
 | Suite | Result |
 |---|---|
 | `cargo test --locked -p tari-cc-private-ballot-hosted -p tari-cc-private-ballot-anchor` | hosted lib 97 passed, 1 ignored (open AUDIT-04); `audit_replay_amplification` 1 passed; `audit_intake_benchmark` 1 ignored (manual); anchor 54 passed |
-| Full workspace `cargo test --locked --workspace` | **2041 passed, 0 failed, 18 ignored**: baseline 2021/0/16 + 20 new; the extra ignored tests are the open AUDIT-04 test and the manual benchmark |
+| Full workspace `cargo test --locked --workspace` | **2042 passed, 0 failed, 19 ignored** on the final code of the second review (2041/0/18 at the first review commit; baseline 2021/0/16). Extra ignored tests: the open AUDIT-04 invariant and two manual benchmarks |
 | `gui`: `tsc --noEmit`, `npm test` | clean; 1151 passed, 0 failed |
 | `hosted-web`: `tsc --noEmit` (with generated WASM bindings), `npm test` | clean; 140 passed, 0 failed |
-| Randomized freeze race (`audit02c`) | 5/5 passes (300 interleavings); mutant detected 5/6 |
+| Randomized freeze race (`audit02c`) | first review: 5/5 passes, mutant detected 5/6. Second review: 10/10 passes with fresh seeds; deterministic `audit02` detects the lock-removal mutant 5/5 |
 | Formatting | new audit files `rustfmt`-clean; `lib.rs`/`storage.rs` were not rustfmt-clean at baseline and were not reformatted, to keep the diff reviewable |
 | Hygiene | no dependency manifest, README or image changes; no secret patterns in the diff; generated WASM remains gitignored |
 | AUDIT-01 binding mutant | detected 3/3 |

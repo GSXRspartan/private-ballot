@@ -300,15 +300,13 @@ impl HostedStorage for FreezeHookStorage {
         let mut ballots = self.inner.list_ballots(election_id)?;
         // Models at-rest tampering of a stored package (e.g. a modified
         // database file): the stored nullifier column is left unchanged.
-        if self
+        let tamper = self
             .tamper_first_ballot
-            .load(std::sync::atomic::Ordering::SeqCst)
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let (true, Some(first)) = (tamper, ballots.first_mut())
+            && let Some(last) = first.package_cbor.last_mut()
         {
-            if let Some(first) = ballots.first_mut() {
-                if let Some(last) = first.package_cbor.last_mut() {
-                    *last ^= 0x01;
-                }
-            }
+            *last ^= 0x01;
         }
         Ok(ballots)
     }
@@ -468,24 +466,32 @@ async fn audit02_acknowledged_enrollment_is_never_dropped_by_concurrent_freeze()
     let (sa, va) = enroll(&routers.public, election_id, &secret_a, &enroll_key(1)).await;
     assert_eq!(sa, axum::http::StatusCode::CREATED, "{va}");
 
-    // While the freeze handler is between "list credentials" and "persist the
-    // frozen registry", a second voter enrolls on another request thread.
-    let (tx, rx) = std::sync::mpsc::channel();
+    // The late enrollment is launched from INSIDE the hook, i.e. exactly between
+    // "enrolled keys were listed" and "frozen registry was persisted". Starting
+    // it any earlier would let it finish before the key list is read, which
+    // would pass vacuously on the original code. The hook gives it a bounded
+    // window; a correct implementation holds it behind the freeze, so the
+    // window simply times out and the request is refused afterwards.
+    type LateEnrollment = Arc<Mutex<Option<std::thread::JoinHandle<axum::http::StatusCode>>>>;
+    let late: LateEnrollment = Arc::new(Mutex::new(None));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let hook_late = late.clone();
     let public = routers.public.clone();
     let late_secret = secret_b.clone();
-    let late_thread = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap_or_else(|_| panic!("runtime"));
-        let result = rt.block_on(enroll(&public, election_id, &late_secret, &enroll_key(2)));
-        let _ = tx.send(result.0);
-    });
-    let (hook_tx, hook_rx) = std::sync::mpsc::channel();
     storage.set_hook(Box::new(move || {
-        // Give the concurrent request a bounded window to complete. A correct
-        // implementation blocks it until the freeze has committed.
-        let _ = hook_tx.send(rx.recv_timeout(Duration::from_millis(1500)).ok());
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|_| panic!("runtime"));
+            let status = rt
+                .block_on(enroll(&public, election_id, &late_secret, &enroll_key(2)))
+                .0;
+            let _ = done_tx.send(());
+            status
+        });
+        *hook_late.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        let _ = done_rx.recv_timeout(Duration::from_millis(1500));
     }));
 
     let (sf, tf) = req(
@@ -497,18 +503,14 @@ async fn audit02_acknowledged_enrollment_is_never_dropped_by_concurrent_freeze()
     )
     .await;
     assert_eq!(sf, axum::http::StatusCode::OK, "{tf}");
-    late_thread
+    // The outcome of the SAME concurrent request, not a fresh one.
+    let late_status = late
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(|| panic!("the hook must have launched the late enrollment"))
         .join()
         .unwrap_or_else(|_| panic!("late enrollment thread"));
-    let during_freeze = hook_rx.recv().ok().flatten();
-    let late_status = match during_freeze {
-        Some(status) => status,
-        // The request was held back by the freeze; it must now be refused.
-        None => {
-            let (s, _) = enroll(&routers.public, election_id, &secret_b, &enroll_key(2)).await;
-            s
-        }
-    };
 
     let frozen = storage
         .get_frozen_registry(election_id)
@@ -1302,6 +1304,39 @@ async fn audit03_tampered_stored_ballot_blocks_acceptance_and_finalization() {
             .as_deref(),
         Some("closed")
     );
+    // CONTROL: the refusal above must be caused by the tampering and nothing
+    // else (binding, state, fixture). With the tamper removed, the very same
+    // election finalizes, and results/archive then replay cleanly.
+    storage
+        .tamper_first_ballot
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (sf2, tf2) = req(
+        routers.admin.clone(),
+        "POST",
+        &format!("/api/v1/admin/elections/{}/finalize", f.election_id),
+        None,
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(sf2, axum::http::StatusCode::OK, "control finalize: {tf2}");
+    // A finalized election read through tampered storage must also fail
+    // closed on first read (the replay cache is empty for this process).
+    storage
+        .tamper_first_ballot
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (sr, tr) = req(
+        routers.public.clone(),
+        "GET",
+        &format!("/api/v1/elections/{}/archive", f.election_id),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        sr,
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "archive served over a tampered ledger: {tr}"
+    );
 }
 
 /// AUDIT-03: concurrent re-votes by one credential (different choices and
@@ -1483,4 +1518,386 @@ async fn audit01e_legacy_v1_self_service_election_keeps_organizer_control() {
     )
     .await;
     assert_eq!(s, axum::http::StatusCode::OK, "{v}");
+}
+
+// ---------------------------------------------------------------------------
+// Operator inspection SQL: accuracy and parity with the backend's own checks
+// ---------------------------------------------------------------------------
+
+const INSPECTION_SQL: &str = include_str!("../../../../deploy/staging/audit-2026-12-inspect.sql");
+
+type Rows = Vec<Vec<String>>;
+
+/// Executes every statement of the committed inspection file (dot-commands and
+/// comments stripped, exactly the SELECTs an operator's `sqlite3` would run)
+/// through a READ-ONLY connection and returns each statement's rows.
+fn run_inspection(db: &std::path::Path) -> Vec<Rows> {
+    let mut script = String::new();
+    for line in INSPECTION_SQL.lines() {
+        let t = line.trim_start();
+        if t.starts_with("--") || t.starts_with('.') {
+            continue;
+        }
+        script.push_str(line);
+        script.push('\n');
+    }
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap_or_else(|_| panic!("open read-only"));
+    let mut out = Vec::new();
+    for stmt in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        assert!(
+            stmt.to_ascii_uppercase().starts_with("SELECT"),
+            "inspection file must contain only SELECT statements: {stmt}"
+        );
+        let mut prepared = conn
+            .prepare(stmt)
+            .unwrap_or_else(|e| panic!("inspection statement failed to prepare: {e}\n{stmt}"));
+        let cols = prepared.column_count();
+        let rows = prepared
+            .query_map([], |row| {
+                (0..cols)
+                    .map(|i| {
+                        Ok(match row.get::<_, rusqlite::types::Value>(i)? {
+                            rusqlite::types::Value::Null => "NULL".to_owned(),
+                            rusqlite::types::Value::Integer(v) => v.to_string(),
+                            rusqlite::types::Value::Real(v) => v.to_string(),
+                            rusqlite::types::Value::Text(v) => v,
+                            rusqlite::types::Value::Blob(_) => "<blob>".to_owned(),
+                        })
+                    })
+                    .collect::<rusqlite::Result<Vec<String>>>()
+            })
+            .unwrap_or_else(|_| panic!("query"))
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap_or_else(|_| panic!("rows"));
+        out.push(rows);
+    }
+    out
+}
+
+fn ids(rows: &Rows) -> std::collections::BTreeSet<String> {
+    rows.iter().map(|r| r[0].clone()).collect()
+}
+
+fn registry_of(scalars: &[u64]) -> (String, String) {
+    let mut keys: Vec<[u8; 32]> = scalars.iter().map(|s| point_bytes(*s)).collect();
+    keys.sort_unstable();
+    let mut w = CanonicalCborWriter::new();
+    assert!(w.write_array_len(keys.len()).is_ok());
+    for k in &keys {
+        assert!(w.write_byte_string(k).is_ok());
+    }
+    let registry = RegistrySnapshot::from_canonical_cbor(&w.into_bytes())
+        .unwrap_or_else(|_| panic!("registry"));
+    let cbor = registry
+        .to_canonical_cbor()
+        .unwrap_or_else(|_| panic!("registry cbor"));
+    let commit = registry
+        .canonical_commitment(&Blake3HashProviderV1)
+        .unwrap_or_else(|_| panic!("commitment"));
+    (hex_encode(&cbor), hex_encode(commit.as_bytes()))
+}
+
+async fn organizer_status(
+    public: &axum::Router,
+    election_id: &str,
+    secret: &str,
+) -> axum::http::StatusCode {
+    organizer_call(
+        public,
+        "GET",
+        &format!("/api/v1/organizer/elections/{election_id}"),
+        None,
+        Some(secret),
+    )
+    .await
+    .0
+}
+
+/// Drives one genuine self-service election to `open` through the organizer
+/// routes and returns nothing: every step must succeed.
+async fn organizer_open_election(
+    public: &axum::Router,
+    election_id: &str,
+    secret: &str,
+    voters: &[u64],
+) {
+    organizer_create_ok(public, election_id, secret, voters.len() as i64 + 1).await;
+    let base = format!("/api/v1/organizer/elections/{election_id}");
+    let (s, v) = organizer_call(
+        public,
+        "POST",
+        &format!("{base}/open-enrollment"),
+        None,
+        Some(secret),
+    )
+    .await;
+    assert!(s.is_success(), "open-enrollment: {v}");
+    for scalar in voters {
+        let (s, v) = organizer_call(
+            public,
+            "POST",
+            &format!("{base}/invitations"),
+            None,
+            Some(secret),
+        )
+        .await;
+        assert_eq!(s, axum::http::StatusCode::CREATED, "invitation: {v}");
+        let invitation = v["invitation_secret_hex"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let (s, v) = enroll(public, election_id, &invitation, &enroll_key(*scalar)).await;
+        assert_eq!(s, axum::http::StatusCode::CREATED, "enroll: {v}");
+    }
+    for step in ["freeze", "open-voting"] {
+        let (s, v) = organizer_call(
+            public,
+            "POST",
+            &format!("{base}/{step}"),
+            None,
+            Some(secret),
+        )
+        .await;
+        assert!(s.is_success(), "{step}: {v}");
+    }
+}
+
+/// The committed inspection SQL must (a) run unchanged against a database
+/// created by the real migrations, (b) flag exactly the unsafe elections and
+/// no genuine one, and (c) agree with what the patched backend actually
+/// enforces: every row Q1 flags is refused by `check_organizer`, every
+/// unflagged genuine election is still served, including after the storage is
+/// closed and reopened (restart / recovery from a backup copy).
+#[tokio::test]
+async fn audit_inspection_sql_flags_exactly_the_unsafe_elections_and_matches_backend() {
+    let f = fixture();
+    let dir = std::env::temp_dir().join(format!("pb-audit-inspect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|_| panic!("mkdir"));
+    let db = dir.join("inspect.db");
+    let storage: Arc<crate::SqliteStorage> =
+        Arc::new(crate::SqliteStorage::open(&db).unwrap_or_else(|_| panic!("open")));
+    let routers = routers_for(storage.clone(), 10_000);
+
+    // 1. genuine V2 self-service election, driven through the real routes.
+    let owner_v2 = organizer_secret(0x61);
+    organizer_open_election(&routers.public, "gen-v2", &owner_v2, &[11, 12]).await;
+
+    // 2. genuine legacy V1 self-service election (empty proposal question).
+    let owner_v1 = organizer_secret(0x62);
+    create_draft_and_open_enrollment(&routers.admin, "gen-v1", &f.candidate_cbor, 2).await;
+    let slots = storage.list_slots("gen-v1").unwrap_or_default();
+    let inv = issue_invitation_for_slot(&routers.admin, "gen-v1", &slots[0].slot_id).await;
+    assert_eq!(
+        enroll(&routers.public, "gen-v1", &inv, &enroll_key(13))
+            .await
+            .0,
+        axum::http::StatusCode::CREATED
+    );
+    storage
+        .put_organizer_credential(crate::storage::OrganizerCredentialRecord {
+            election_id: "gen-v1".to_owned(),
+            organizer_verifier_hex: crate::organizer_verifier(
+                "gen-v1",
+                &hex_decode(&owner_v1).unwrap_or_default(),
+            ),
+            created_at_ms: 1,
+        })
+        .unwrap_or_else(|_| panic!("v1 capability"));
+    for step in ["freeze", "open-voting"] {
+        let (s, v) = organizer_call(
+            &routers.public,
+            "POST",
+            &format!("/api/v1/organizer/elections/gen-v1/{step}"),
+            None,
+            Some(&owner_v1),
+        )
+        .await;
+        assert!(s.is_success(), "{step}: {v}");
+    }
+
+    // 3. admin-imported election (no draft, no capability).
+    let imported = fixture_with("imp-clean", "rev");
+    assert_eq!(
+        import(routers.admin.clone(), &imported).await,
+        axum::http::StatusCode::CREATED
+    );
+
+    // 4. an election squatted BEFORE the fix (rows written directly, which is
+    //    exactly what the original API did).
+    let squatted = fixture_with("imp-squatted", "rev");
+    assert_eq!(
+        import(routers.admin.clone(), &squatted).await,
+        axum::http::StatusCode::CREATED
+    );
+    let attacker = organizer_secret(0x63);
+    storage
+        .put_election_draft(crate::storage::ElectionDraftRecord {
+            election_id: "imp-squatted".to_owned(),
+            candidate_cbor: f.candidate_cbor.clone(),
+            proof_suite_id: TARI_TRIPTYCH_PROOF_SUITE_ID_V1.to_owned(),
+            min_approvals: 1,
+            max_approvals: 1,
+            allow_abstention: false,
+            governance_revision: "squat".to_owned(),
+            proposal_question: "squat?".to_owned(),
+            authorized_slot_count: 1,
+            external_roster_commitment_hex: None,
+            eligibility_state: "DRAFT".to_owned(),
+            created_at_ms: 2,
+        })
+        .unwrap_or_else(|_| panic!("squat draft"));
+    storage
+        .put_organizer_credential(crate::storage::OrganizerCredentialRecord {
+            election_id: "imp-squatted".to_owned(),
+            organizer_verifier_hex: crate::organizer_verifier(
+                "imp-squatted",
+                &hex_decode(&attacker).unwrap_or_default(),
+            ),
+            created_at_ms: 2,
+        })
+        .unwrap_or_else(|_| panic!("squat credential"));
+
+    // 5/6. partially completed freezes: frozen row persisted, state still
+    //      ENROLLMENT_OPEN. `partial-ok` matches the enrolled keys,
+    //      `partial-bad` does not (a voter enrolled after the row was written).
+    for (id, frozen_scalars) in [
+        ("partial-ok", vec![21u64, 22]),
+        ("partial-bad", vec![21u64]),
+    ] {
+        create_draft_and_open_enrollment(&routers.admin, id, &f.candidate_cbor, 3).await;
+        let slots = storage.list_slots(id).unwrap_or_default();
+        for (slot, scalar) in slots.iter().zip([21u64, 22]) {
+            let inv = issue_invitation_for_slot(&routers.admin, id, &slot.slot_id).await;
+            assert_eq!(
+                enroll(&routers.public, id, &inv, &enroll_key(scalar))
+                    .await
+                    .0,
+                axum::http::StatusCode::CREATED
+            );
+        }
+        let (registry_hex, commit_hex) = registry_of(&frozen_scalars);
+        storage
+            .put_frozen_registry(crate::storage::FrozenRegistryRecord {
+                election_id: id.to_owned(),
+                registry_cbor_hex: registry_hex,
+                registry_commitment_hex: commit_hex,
+                authorized_slot_count: 3,
+                enrolled_count: frozen_scalars.len() as i64,
+                frozen_at_ms: 3,
+                external_roster_commitment_hex: None,
+            })
+            .unwrap_or_else(|_| panic!("partial frozen row"));
+        // AUDIT-02b on the SQLite path: once a frozen row exists, a further
+        // enrollment must be refused even though the state is still open.
+        let third = issue_invitation_for_slot(&routers.admin, id, &slots[2].slot_id).await;
+        let (s, v) = enroll(&routers.public, id, &third, &enroll_key(23)).await;
+        assert_eq!(
+            s,
+            axum::http::StatusCode::CONFLICT,
+            "{id}: enrollment after a started freeze: {v}"
+        );
+    }
+
+    // ---- run the committed SQL against the real database -------------------
+    let results = run_inspection(&db);
+    assert_eq!(results.len(), 5, "Q1..Q5");
+    let q1 = ids(&results[0]);
+    let q2 = ids(&results[1]);
+    assert_eq!(
+        q1,
+        ["imp-squatted".to_owned()].into(),
+        "Q1 rows: {:?}",
+        results[0]
+    );
+    assert_eq!(
+        q2,
+        ["partial-bad".to_owned(), "partial-ok".to_owned()].into(),
+        "Q2 rows: {:?}",
+        results[1]
+    );
+    assert!(
+        results[2].is_empty(),
+        "Q3 must be empty here: {:?}",
+        results[2]
+    );
+    assert_eq!(results[3], vec![vec!["7".to_owned()]], "schema version");
+    let provenance: std::collections::BTreeMap<String, String> = results[4]
+        .iter()
+        .map(|r| (r[0].clone(), r[2].clone()))
+        .collect();
+    assert_eq!(provenance["imp-clean"], "admin_import");
+    assert_eq!(provenance["gen-v2"], "self_service_or_capability");
+    assert_eq!(provenance["gen-v1"], "self_service_or_capability");
+    assert_eq!(provenance["imp-squatted"], "self_service_or_capability");
+
+    // ---- parity with the backend, before and after a restart ---------------
+    let mut storage = storage;
+    let mut routers = routers;
+    for restart in [false, true] {
+        if restart {
+            // A real restart: close the original connection and process state,
+            // then open the same file with a fresh storage and fresh AppState.
+            drop(routers);
+            drop(storage);
+            storage =
+                Arc::new(crate::SqliteStorage::open(&db).unwrap_or_else(|_| panic!("reopen")));
+            routers = routers_for(storage.clone(), 10_000);
+        }
+        for (id, secret, expect_ok) in [
+            ("gen-v2", &owner_v2, true),
+            ("gen-v1", &owner_v1, true),
+            ("imp-squatted", &attacker, false),
+        ] {
+            let status = organizer_status(&routers.public, id, secret).await;
+            assert_eq!(
+                status.is_success(),
+                expect_ok,
+                "restart={restart} {id}: backend answered {status}, inspection flagged={}",
+                q1.contains(id)
+            );
+            assert_eq!(
+                q1.contains(id),
+                !expect_ok,
+                "Q1 and check_organizer disagree for {id}"
+            );
+        }
+        // The squatter cannot close the imported election (restart or not).
+        let (s, _) = organizer_call(
+            &routers.public,
+            "POST",
+            "/api/v1/organizer/elections/imp-squatted/close",
+            None,
+            Some(&attacker),
+        )
+        .await;
+        assert_eq!(s, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            election_state(storage.as_ref(), "imp-squatted")
+                .await
+                .as_deref(),
+            Some("open")
+        );
+    }
+
+    // The freeze retry of a mismatching partial freeze fails closed; the
+    // matching one completes and reports the committed commitment.
+    let (s, v) = freeze(&routers.admin, "partial-bad").await;
+    assert_eq!(s, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["code"], "frozen_registry_inconsistent");
+    let (s, v) = freeze(&routers.admin, "partial-ok").await;
+    assert_eq!(s, axum::http::StatusCode::OK, "{v}");
+    let committed = storage
+        .get_frozen_registry("partial-ok")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("frozen"));
+    assert_eq!(
+        v["registry_commitment_hex"],
+        committed.registry_commitment_hex
+    );
+
+    // The database was only ever read by the inspection step.
+    let _ = std::fs::remove_dir_all(&dir);
 }

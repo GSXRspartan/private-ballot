@@ -7,6 +7,15 @@ Detailed evidence:
 * `docs/security/INDEPENDENT_ADVERSARIAL_AUDIT_2026-12.md` — first-round audit (revised).
 * `docs/security/AUDIT_REMEDIATION_REVIEW_2026-12.md` — §1 patch review, §2 benchmarks, §3 privacy analysis.
 
+> **Update (Phase 4–5 session).** The Phase 4/5 drafts named below have since
+> been independently reviewed. Results, corrections and the merge-readiness
+> verdict are in `docs/security/PR2_INDEPENDENT_REVIEW_2026-12.md`; the
+> deployment procedure is `STAGING_DEPLOYMENT_PLAN_2026-12.md`; the AUDIT-04/05
+> and AUDIT-06/07/10 work is planned in `REMAINING_RISKS_ENGINEERING_PLAN_2026-12.md`
+> and `PRIVACY_REDESIGN_PLAN_2026-12.md`. The inspection procedure originally
+> given in the remediation review (open the backup in place) was wrong and is
+> corrected. The "unreviewed" status below describes the state at hand-off only.
+
 ## Process note for the next session
 
 An earlier session also drafted Phase 4/5 material:

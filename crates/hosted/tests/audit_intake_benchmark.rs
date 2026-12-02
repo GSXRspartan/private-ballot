@@ -50,6 +50,9 @@ use tower::ServiceExt;
 
 const ELECTION: &str = "audit-intake-benchmark";
 
+/// (package bytes, nullifier = linking tag)
+type Proofed = (Vec<u8>, Vec<u8>);
+
 struct Fixture {
     manifest: ElectionManifest,
     candidates: CandidateSet,
@@ -195,7 +198,7 @@ async fn audit_intake_cost_by_stored_ballot_count() {
                 .collect::<Vec<_>>()
         }));
     }
-    let mut valid: Vec<(u64, (Vec<u8>, Vec<u8>))> = handles
+    let mut valid: Vec<(u64, Proofed)> = handles
         .into_iter()
         .flat_map(|h| h.join().unwrap())
         .collect();
@@ -255,4 +258,118 @@ async fn audit_intake_cost_by_stored_ballot_count() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Cost of replaying N stored ballots the way `replay_ledger` does today
+/// (one full verification per package, each rebuilding the election context)
+/// versus the existing batch verifier (`verify_approval_ballot_packages_batch_v1`,
+/// one shared election context and a shared multiscalar batch), followed by the
+/// same ordered ledger acceptance. Also checks that both paths accept exactly the
+/// same ballots with the same nullifiers, in the same order.
+///
+/// ```text
+/// BENCH_RING=1024 BENCH_REPLAY_N=250 \
+///   cargo test --release --locked -p tari-cc-private-ballot-hosted \
+///   --test audit_intake_benchmark audit_batch_vs_sequential -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "manual release benchmark for the AUDIT-05 plan; see doc comment"]
+fn audit_batch_vs_sequential_replay_cost() {
+    use tari_cc_private_ballot_ballot::ElectionLifecycleV1;
+    use tari_cc_private_ballot_verifier::{
+        BallotAcceptanceLedger, ingest_approval_ballot_package_v1,
+        verify_approval_ballot_packages_batch_v1,
+    };
+    let ring: u64 = std::env::var("BENCH_RING")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let n: u64 = std::env::var("BENCH_REPLAY_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    assert!(n <= ring);
+    let f = Arc::new(fixture(ring));
+    let workers = std::thread::available_parallelism()
+        .map(|c| c.get())
+        .unwrap_or(1) as u64;
+    let mut handles = Vec::new();
+    for w in 0..workers {
+        let f = f.clone();
+        handles.push(std::thread::spawn(move || {
+            (1..=n)
+                .filter(|v| v % workers == w)
+                .map(|v| (v, package(&f, v, false).0))
+                .collect::<Vec<_>>()
+        }));
+    }
+    let mut packages: Vec<(u64, Vec<u8>)> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    packages.sort_by_key(|(v, _)| *v);
+    let packages: Vec<Vec<u8>> = packages.into_iter().map(|(_, p)| p).collect();
+
+    let p = Blake3HashProviderV1;
+    let verifier = build_tari_triptych_verifier_from_registry_v1(&f.registry, &p).unwrap();
+    let mut lifecycle = ElectionLifecycleV1::new();
+    lifecycle
+        .freeze(
+            f.manifest.canonical_hash(&p).unwrap(),
+            f.manifest.registry_commitment(),
+        )
+        .unwrap();
+    lifecycle.open().unwrap();
+
+    let t0 = Instant::now();
+    let mut sequential = BallotAcceptanceLedger::new();
+    for pkg in &packages {
+        ingest_approval_ballot_package_v1(
+            pkg,
+            &f.manifest,
+            &f.candidates,
+            &lifecycle,
+            &mut sequential,
+            &p,
+            &verifier,
+        )
+        .unwrap();
+    }
+    let seq_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t1 = Instant::now();
+    let refs: Vec<&[u8]> = packages.iter().map(Vec::as_slice).collect();
+    let results =
+        verify_approval_ballot_packages_batch_v1(&refs, &f.manifest, &f.candidates, &p, &verifier);
+    let mut batched = BallotAcceptanceLedger::new();
+    for result in results {
+        batched
+            .accept_verified(&lifecycle, result.unwrap())
+            .unwrap();
+    }
+    let batch_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+    let a: Vec<Vec<u8>> = sequential
+        .accepted_ballots()
+        .iter()
+        .map(|b| b.election_scoped_nullifier().to_vec())
+        .collect();
+    let b: Vec<Vec<u8>> = batched
+        .accepted_ballots()
+        .iter()
+        .map(|b| b.election_scoped_nullifier().to_vec())
+        .collect();
+    assert_eq!(
+        a, b,
+        "batch and sequential replay must accept identical ballots in identical order"
+    );
+    println!(
+        "ring,stored_ballots,sequential_ms,batch_ms,per_proof_seq_ms,per_proof_batch_ms,speedup"
+    );
+    println!(
+        "{ring},{n},{seq_ms:.0},{batch_ms:.0},{:.2},{:.2},{:.2}",
+        seq_ms / n as f64,
+        batch_ms / n as f64,
+        seq_ms / batch_ms
+    );
 }

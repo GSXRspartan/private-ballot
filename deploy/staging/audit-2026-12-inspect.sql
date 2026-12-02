@@ -1,11 +1,29 @@
 -- Read-only inspection for the December 2026 independent audit remediation.
 --
--- Run ONLY against a verified backup copy opened read-only, never the live
--- database file, e.g.:
---   sqlite3 -readonly "file:/path/to/verified-backup.sqlite3?mode=ro" \
+-- NEVER run this against the live database file, and do not open the verified
+-- backup in place (SQLite creates -shm/-wal sidecars next to a WAL-mode file,
+-- even when opened read-only). Work on a private, read-only copy instead:
+--
+--   WORK="$(mktemp -d)" && chmod 700 "$WORK"
+--   cp /var/lib/private-ballot-hosted/backups/<verified>.sqlite3 "$WORK/inspect.sqlite3"
+--   chmod 400 "$WORK/inspect.sqlite3"
+--   sha256sum "$WORK/inspect.sqlite3" | tee "$WORK/before.sha"
+--   sqlite3 -readonly "file:$WORK/inspect.sqlite3?immutable=1" \
 --     < deploy/staging/audit-2026-12-inspect.sql
--- Every statement is a SELECT. Output contains election ids and states only:
--- no invitation verifiers, organizer verifiers, keys or ballot bytes.
+--   sha256sum -c "$WORK/before.sha" && rm -rf "$WORK"
+--
+-- `immutable=1` makes SQLite ignore the (absent) WAL and refuse writes; it is
+-- correct for a copy of a `.backup` file, which is self-contained.
+--
+-- Every statement is a SELECT. Output contains election ids, states and
+-- counts only: no invitation verifiers, organizer verifiers, keys or ballot
+-- bytes.
+--
+-- Interpretation: see docs/security/STAGING_DEPLOYMENT_PLAN_2026-12.md.
+-- Q1 cannot recompute the canonical manifest; it checks the byte-level
+-- registry/candidate binding only. A capability that passes Q1 can still be
+-- refused by the patched backend if the stored manifest differs from a fresh
+-- derivation, so the isolated-drill organizer check in the plan is mandatory.
 
 .headers on
 .mode column
@@ -58,3 +76,21 @@ WHERE o.election_id IS NULL
 
 -- Q4: schema version (must be exactly 7 for the supported recovery path).
 SELECT value AS schema_version FROM meta WHERE key = 'schema_version';
+
+-- Q5: inventory of every persisted election with its provenance, so the
+-- operator can compare against their own records of which ids were imported
+-- through the admin plane (the only ids that were squattable before the fix)
+-- and which were created through the self-service organizer plane.
+-- 'self_service_or_capability' cannot distinguish a genuine self-service
+-- election from a squat; that is what Q1 is for.
+SELECT e.id AS election_id,
+       e.state AS election_state,
+       CASE WHEN o.election_id IS NOT NULL AND d.election_id IS NOT NULL
+                 THEN 'self_service_or_capability'
+            WHEN d.election_id IS NOT NULL THEN 'admin_draft'
+            WHEN o.election_id IS NOT NULL THEN 'orphan_capability'
+            ELSE 'admin_import' END AS provenance
+FROM elections e
+LEFT JOIN election_drafts d       ON d.election_id = e.id
+LEFT JOIN organizer_credentials o ON o.election_id = e.id
+ORDER BY e.id;
