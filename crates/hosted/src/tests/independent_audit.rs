@@ -228,6 +228,8 @@ type Hook = Box<dyn FnOnce() + Send>;
 struct FreezeHookStorage {
     inner: InMemoryStorage,
     hook: Mutex<Option<Hook>>,
+    fail_scrub_once: std::sync::atomic::AtomicBool,
+    tamper_first_ballot: std::sync::atomic::AtomicBool,
 }
 
 impl FreezeHookStorage {
@@ -235,6 +237,8 @@ impl FreezeHookStorage {
         Self {
             inner: InMemoryStorage::new(),
             hook: Mutex::new(None),
+            fail_scrub_once: std::sync::atomic::AtomicBool::new(false),
+            tamper_first_ballot: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn set_hook(&self, hook: Hook) {
@@ -293,7 +297,20 @@ impl HostedStorage for FreezeHookStorage {
         self.inner.insert_ballot(record)
     }
     fn list_ballots(&self, election_id: &str) -> Result<Vec<BallotRecord>, StorageError> {
-        self.inner.list_ballots(election_id)
+        let mut ballots = self.inner.list_ballots(election_id)?;
+        // Models at-rest tampering of a stored package (e.g. a modified
+        // database file): the stored nullifier column is left unchanged.
+        if self
+            .tamper_first_ballot
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(first) = ballots.first_mut() {
+                if let Some(last) = first.package_cbor.last_mut() {
+                    *last ^= 0x01;
+                }
+            }
+        }
+        Ok(ballots)
     }
     fn put_election_draft(&self, record: ElectionDraftRecord) -> Result<(), StorageError> {
         self.inner.put_election_draft(record)
@@ -381,6 +398,12 @@ impl HostedStorage for FreezeHookStorage {
         self.inner.count_enrolled_credentials(election_id)
     }
     fn scrub_enrollment_linkage(&self, election_id: &str) -> Result<(), StorageError> {
+        if self
+            .fail_scrub_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StorageError::Db);
+        }
         self.inner.scrub_enrollment_linkage(election_id)
     }
     fn complete_enrollment(
@@ -920,4 +943,544 @@ async fn audit04_junk_ballots_cannot_lock_out_a_legitimate_voter() {
         axum::http::StatusCode::CREATED,
         "legitimate voter locked out: {v}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Second-round verification of the AUDIT-01/02/03 patches
+// ---------------------------------------------------------------------------
+
+async fn freeze(
+    admin: &axum::Router,
+    election_id: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let (s, t) = req(
+        admin.clone(),
+        "POST",
+        &format!("/api/v1/admin/elections/{election_id}/freeze"),
+        None,
+        &[ADMIN],
+    )
+    .await;
+    (
+        s,
+        serde_json::from_str(&t).unwrap_or_else(|_| serde_json::json!({ "raw": t })),
+    )
+}
+
+fn frozen_keys(storage: &dyn HostedStorage, election_id: &str) -> Vec<Vec<u8>> {
+    let frozen = storage
+        .get_frozen_registry(election_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("frozen registry"));
+    RegistrySnapshot::from_canonical_cbor(
+        &hex_decode(&frozen.registry_cbor_hex).unwrap_or_default(),
+    )
+    .unwrap_or_else(|_| panic!("registry"))
+    .entries()
+    .iter()
+    .map(|e| e.governance_key().as_bytes().to_vec())
+    .collect()
+}
+
+/// AUDIT-02 failure path: if a freeze persisted the frozen registry but failed
+/// before leaving ENROLLMENT_OPEN, a later enrollment must not be acknowledged
+/// and then silently excluded by the retry (which reuses the stored row), and
+/// the retry's response must describe the committed registry.
+#[tokio::test]
+async fn audit02b_freeze_retry_after_partial_failure_never_drops_acknowledged_enrollment() {
+    let f = fixture();
+    let storage = Arc::new(FreezeHookStorage::new());
+    let routers = routers_for(storage.clone(), 10_000);
+    let election_id = "audit-freeze-retry";
+    create_draft_and_open_enrollment(&routers.admin, election_id, &f.candidate_cbor, 3).await;
+    let slots = storage.list_slots(election_id).unwrap_or_default();
+    let secret_a = issue_invitation_for_slot(&routers.admin, election_id, &slots[0].slot_id).await;
+    let secret_b = issue_invitation_for_slot(&routers.admin, election_id, &slots[1].slot_id).await;
+    let (sa, _) = enroll(&routers.public, election_id, &secret_a, &enroll_key(1)).await;
+    assert_eq!(sa, axum::http::StatusCode::CREATED);
+
+    storage
+        .fail_scrub_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s1, v1) = freeze(&routers.admin, election_id).await;
+    assert_eq!(s1, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{v1}");
+
+    let (late, late_body) = enroll(&routers.public, election_id, &secret_b, &enroll_key(2)).await;
+    let (s2, v2) = freeze(&routers.admin, election_id).await;
+    assert_eq!(s2, axum::http::StatusCode::OK, "{v2}");
+
+    let keys = frozen_keys(storage.as_ref(), election_id);
+    assert!(
+        !late.is_success() || keys.contains(&point_bytes(2).to_vec()),
+        "late voter acknowledged ({late} {late_body}) but excluded from the committed ring"
+    );
+    let stored = storage
+        .get_frozen_registry(election_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("frozen"));
+    assert_eq!(
+        v2["registry_commitment_hex"], stored.registry_commitment_hex,
+        "freeze response must report the committed registry"
+    );
+    assert_eq!(v2["enrolled_count"], stored.enrolled_count);
+    assert_eq!(
+        storage
+            .count_enrolled_credentials(election_id)
+            .unwrap_or(-1),
+        keys.len() as i64
+    );
+}
+
+/// AUDIT-02 randomized interleavings on the real SQLite storage and a
+/// multi-threaded runtime: concurrent enrollments race one freeze. For every
+/// run the acknowledged set must equal the frozen ring exactly, the stored
+/// enrollment rows must match, and the successful freeze response must report
+/// the committed commitment. Set AUDIT_SEED to replay a specific run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn audit02c_randomized_concurrent_enrollment_and_freeze_on_sqlite() {
+    use rand::{Rng, SeedableRng};
+    let seed: u64 = std::env::var("AUDIT_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| rand::thread_rng().r#gen());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let f = fixture();
+    let dir = std::env::temp_dir().join(format!(
+        "pb-audit-freeze-race-{}-{seed}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|_| panic!("mkdir"));
+    let storage: Arc<crate::SqliteStorage> = Arc::new(
+        crate::SqliteStorage::open(&dir.join("race.db")).unwrap_or_else(|_| panic!("open sqlite")),
+    );
+    let routers = routers_for(storage.clone(), 10_000);
+    const RUNS: usize = 60;
+    const VOTERS: usize = 8;
+    for run in 0..RUNS {
+        let election_id = format!("audit-race-{run}");
+        create_draft_and_open_enrollment(
+            &routers.admin,
+            &election_id,
+            &f.candidate_cbor,
+            VOTERS as i64,
+        )
+        .await;
+        let slots = storage.list_slots(&election_id).unwrap_or_default();
+        let mut secrets = Vec::new();
+        for slot in &slots {
+            secrets
+                .push(issue_invitation_for_slot(&routers.admin, &election_id, &slot.slot_id).await);
+        }
+        let mut handles = Vec::new();
+        for (i, secret) in secrets.into_iter().enumerate() {
+            let delay = rng.gen_range(0..1_500u64);
+            let public = routers.public.clone();
+            let eid = election_id.clone();
+            handles.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_micros(delay)).await;
+                let key = enroll_key(100 + i as u64);
+                let (s, _) = enroll(&public, &eid, &secret, &key).await;
+                (point_bytes(100 + i as u64).to_vec(), s)
+            }));
+        }
+        let freeze_delay = rng.gen_range(0..1_500u64);
+        let admin = routers.admin.clone();
+        let eid = election_id.clone();
+        let freeze_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_micros(freeze_delay)).await;
+            freeze(&admin, &eid).await
+        });
+        let mut acknowledged = Vec::new();
+        for h in handles {
+            let (key, s) = h.await.unwrap_or_else(|_| panic!("join"));
+            assert!(
+                s.is_success() || s == axum::http::StatusCode::CONFLICT,
+                "seed {seed} run {run}: unexpected enrollment status {s}"
+            );
+            if s.is_success() {
+                acknowledged.push(key);
+            }
+        }
+        let (mut fs, mut fv) = freeze_handle.await.unwrap_or_else(|_| panic!("join"));
+        if fs == axum::http::StatusCode::CONFLICT && fv["code"] == "empty_registry" {
+            // Freeze ran before any enrollment committed; freeze again now.
+            (fs, fv) = freeze(&routers.admin, &election_id).await;
+        }
+        assert_eq!(
+            fs,
+            axum::http::StatusCode::OK,
+            "seed {seed} run {run}: {fv}"
+        );
+        let mut ring = frozen_keys(storage.as_ref(), &election_id);
+        ring.sort();
+        acknowledged.sort();
+        assert_eq!(
+            ring, acknowledged,
+            "seed {seed} run {run}: acknowledged enrollments and frozen ring differ"
+        );
+        let stored = storage
+            .get_frozen_registry(&election_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("frozen"));
+        assert_eq!(
+            fv["registry_commitment_hex"], stored.registry_commitment_hex,
+            "seed {seed} run {run}"
+        );
+        assert_eq!(
+            storage
+                .count_enrolled_credentials(&election_id)
+                .unwrap_or(-1),
+            ring.len() as i64,
+            "seed {seed} run {run}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AUDIT-03: the single-package path used by intake must give exactly the
+/// accept/reject decision and error code of the original per-package ingestion
+/// for valid, forged, malformed and foreign packages.
+#[tokio::test]
+async fn audit03_single_package_verification_matches_original_ingestion() {
+    use tari_cc_private_ballot_verifier::{
+        BallotAcceptanceLedger, ingest_approval_ballot_package_v1,
+        verify_approval_ballot_packages_batch_v1,
+    };
+    let f = fixture();
+    let other = fixture_with("audit-differential-other", "rev");
+    let (manifest, candidates, registry) = load_fixture(&f);
+    let p = Blake3HashProviderV1;
+    let verifier = build_tari_triptych_verifier_from_registry_v1(&registry, &p)
+        .unwrap_or_else(|_| panic!("verifier"));
+    let mut lifecycle = tari_cc_private_ballot_ballot::ElectionLifecycleV1::new();
+    assert!(
+        lifecycle
+            .freeze(
+                manifest.canonical_hash(&p).unwrap_or_else(|_| panic!("mh")),
+                manifest.registry_commitment()
+            )
+            .is_ok()
+    );
+    assert!(lifecycle.open().is_ok());
+    let header = tari_cc_private_ballot_crypto::TARI_TRIPTYCH_PROOF_ENVELOPE_HEADER_BYTES;
+    let mut tag_swap = proof_for(&f, 1, b"candidate-a");
+    tag_swap[2..header].copy_from_slice(&point_bytes(7));
+    let mut flipped = proof_for(&f, 2, b"candidate-b");
+    let n = flipped.len();
+    flipped[n / 2] ^= 0x10;
+    let mut packages: Vec<(&str, Vec<u8>)> = vec![
+        ("valid-1", make_package(&f, 1, b"candidate-a")),
+        ("valid-2", make_package(&f, 2, b"candidate-b")),
+        ("valid-3", make_package(&f, 3, b"candidate-c")),
+        (
+            "transplant",
+            package_with(&f, b"candidate-b", proof_for(&f, 1, b"candidate-a")),
+        ),
+        ("tag-swap", package_with(&f, b"candidate-a", tag_swap)),
+        ("flipped", package_with(&f, b"candidate-b", flipped)),
+        ("foreign", make_package(&other, 1, b"candidate-a")),
+        ("garbage", vec![0xa1, 0x00, 0x00]),
+        ("empty", Vec::new()),
+    ];
+    let mut truncated = make_package(&f, 3, b"candidate-a");
+    truncated.truncate(truncated.len() - 3);
+    packages.push(("truncated", truncated));
+    for (label, pkg) in &packages {
+        let mut ledger = BallotAcceptanceLedger::new();
+        let original = ingest_approval_ballot_package_v1(
+            pkg,
+            &manifest,
+            &candidates,
+            &lifecycle,
+            &mut ledger,
+            &p,
+            &verifier,
+        )
+        .map(|()| {
+            ledger.accepted_ballots()[0]
+                .election_scoped_nullifier()
+                .to_vec()
+        })
+        .map_err(|e| e.code());
+        let patched = verify_approval_ballot_packages_batch_v1(
+            &[pkg.as_slice()],
+            &manifest,
+            &candidates,
+            &p,
+            &verifier,
+        )
+        .pop()
+        .unwrap_or_else(|| panic!("one result"))
+        .map(|v| v.nullifier().as_bytes().to_vec())
+        .map_err(|e| e.code());
+        assert_eq!(original, patched, "{label}: decision diverged");
+        assert_eq!(original.is_ok(), label.starts_with("valid"), "{label}");
+    }
+}
+
+/// AUDIT-03: tampering with a stored package must never let a new ballot be
+/// accepted on top of an unverifiable ledger, nor let the election finalize.
+#[tokio::test]
+async fn audit03_tampered_stored_ballot_blocks_acceptance_and_finalization() {
+    let f = fixture();
+    let storage = Arc::new(FreezeHookStorage::new());
+    let routers = routers_for(storage.clone(), 10_000);
+    assert_eq!(
+        import(routers.admin.clone(), &f).await,
+        axum::http::StatusCode::CREATED
+    );
+    let (s, _) = submit(
+        &routers.public,
+        &f.election_id,
+        "pre-tamper",
+        &make_package(&f, 1, b"candidate-a"),
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::CREATED);
+    storage
+        .tamper_first_ballot
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, v) = submit(
+        &routers.public,
+        &f.election_id,
+        "post-tamper",
+        &make_package(&f, 2, b"candidate-b"),
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(
+        storage
+            .inner
+            .list_ballots(&f.election_id)
+            .unwrap_or_default()
+            .len(),
+        1
+    );
+    // Cheap rejections stay rejections; they never accept anything.
+    let (s, _) = submit(&routers.public, &f.election_id, "junk", &[0x00]).await;
+    assert_eq!(s, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = submit(
+        &routers.public,
+        &f.election_id,
+        "revote",
+        &make_package(&f, 1, b"candidate-c"),
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::CONFLICT);
+    let (sc, _) = req(
+        routers.admin.clone(),
+        "POST",
+        &format!("/api/v1/admin/elections/{}/close", f.election_id),
+        None,
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(sc, axum::http::StatusCode::OK);
+    storage
+        .inner
+        .put_finalized_transport_binding(FinalizedTransportBindingRecord {
+            election_id: f.election_id.clone(),
+            binding_cbor: desktop_transport_binding(&f, 1),
+        })
+        .unwrap_or_else(|_| panic!("binding"));
+    let (sf, tf) = req(
+        routers.admin.clone(),
+        "POST",
+        &format!("/api/v1/admin/elections/{}/finalize", f.election_id),
+        None,
+        &[ADMIN],
+    )
+    .await;
+    assert!(!sf.is_success(), "finalized over a tampered ledger: {tf}");
+    assert_eq!(
+        election_state(storage.as_ref(), &f.election_id)
+            .await
+            .as_deref(),
+        Some("closed")
+    );
+}
+
+/// AUDIT-03: concurrent re-votes by one credential (different choices and
+/// receipt ids) on a multi-threaded runtime: exactly one is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn audit03_concurrent_revotes_by_one_credential_accept_exactly_one() {
+    let f = fixture();
+    let (routers, storage) = test_routers();
+    assert_eq!(
+        import(routers.admin.clone(), &f).await,
+        axum::http::StatusCode::CREATED
+    );
+    let choices: [&[u8]; 3] = [b"candidate-a", b"candidate-b", b"candidate-c"];
+    let mut handles = Vec::new();
+    for i in 0..9 {
+        let public = routers.public.clone();
+        let eid = f.election_id.clone();
+        let pkg = make_package(&f, 2, choices[i % 3]);
+        handles.push(tokio::spawn(async move {
+            submit(&public, &eid, &format!("race-{i}"), &pkg).await.0
+        }));
+    }
+    let mut created = 0;
+    for h in handles {
+        let s = h.await.unwrap_or_else(|_| panic!("join"));
+        if s == axum::http::StatusCode::CREATED {
+            created += 1;
+        } else {
+            assert_eq!(s, axum::http::StatusCode::CONFLICT);
+        }
+    }
+    assert_eq!(created, 1);
+    assert_eq!(
+        storage
+            .list_ballots(&f.election_id)
+            .unwrap_or_default()
+            .len(),
+        1
+    );
+}
+
+/// AUDIT-01 hardening: a capability squatted BEFORE the creation-time fix
+/// (modelled by writing the rows directly) must not authorize any organizer
+/// route on the imported election after an upgrade/restart.
+#[tokio::test]
+async fn audit01d_pre_fix_squatted_capability_is_rejected_after_upgrade() {
+    let f = fixture();
+    let (routers, storage) = test_routers();
+    assert_eq!(
+        import(routers.admin.clone(), &f).await,
+        axum::http::StatusCode::CREATED
+    );
+    let attacker = organizer_secret(0xAB);
+    storage
+        .put_election_draft(crate::storage::ElectionDraftRecord {
+            election_id: f.election_id.clone(),
+            candidate_cbor: f.candidate_cbor.clone(),
+            proof_suite_id: TARI_TRIPTYCH_PROOF_SUITE_ID_V1.to_owned(),
+            min_approvals: 1,
+            max_approvals: 1,
+            allow_abstention: false,
+            governance_revision: "squat".to_owned(),
+            proposal_question: "squat?".to_owned(),
+            authorized_slot_count: 1,
+            external_roster_commitment_hex: None,
+            eligibility_state: "DRAFT".to_owned(),
+            created_at_ms: 1,
+        })
+        .unwrap_or_else(|_| panic!("seed squat draft"));
+    storage
+        .put_organizer_credential(crate::storage::OrganizerCredentialRecord {
+            election_id: f.election_id.clone(),
+            organizer_verifier_hex: crate::organizer_verifier(
+                &f.election_id,
+                &hex_decode(&attacker).unwrap_or_default(),
+            ),
+            created_at_ms: 2,
+        })
+        .unwrap_or_else(|_| panic!("seed squat credential"));
+    for (method, suffix) in [
+        ("GET", ""),
+        ("POST", "/close"),
+        ("POST", "/finalize"),
+        ("GET", "/archive"),
+        ("GET", "/binding-handoff"),
+        ("GET", "/desktop-bootstrap"),
+        ("POST", "/transport-binding/derive"),
+    ] {
+        let body =
+            (method == "POST").then(|| "{\"confirm\":\"derive-from-hosted-ledger\"}".to_owned());
+        let (s, v) = organizer_call(
+            &routers.public,
+            method,
+            &format!("/api/v1/organizer/elections/{}{suffix}", f.election_id),
+            body,
+            Some(&attacker),
+        )
+        .await;
+        assert_eq!(
+            s,
+            axum::http::StatusCode::UNAUTHORIZED,
+            "{method} {suffix}: {v}"
+        );
+    }
+    assert_eq!(
+        election_state(storage.as_ref(), &f.election_id)
+            .await
+            .as_deref(),
+        Some("open")
+    );
+}
+
+/// Backward compatibility of the AUDIT-01 ownership binding: a self-service
+/// election created before V2 questions existed (schema v4/v5: empty
+/// `proposal_question`, legacy V1 manifest) must keep full organizer control
+/// after upgrade. Modelled with the legacy draft flow plus the capability row
+/// such an organizer holds.
+#[tokio::test]
+async fn audit01e_legacy_v1_self_service_election_keeps_organizer_control() {
+    let f = fixture();
+    let (routers, storage) = test_routers();
+    let election_id = "audit-legacy-v1-organizer";
+    create_draft_and_open_enrollment(&routers.admin, election_id, &f.candidate_cbor, 2).await;
+    let slots = storage.list_slots(election_id).unwrap_or_default();
+    let secret = issue_invitation_for_slot(&routers.admin, election_id, &slots[0].slot_id).await;
+    let (s, _) = enroll(&routers.public, election_id, &secret, &enroll_key(1)).await;
+    assert_eq!(s, axum::http::StatusCode::CREATED);
+    let owner = organizer_secret(0x51);
+    storage
+        .put_organizer_credential(crate::storage::OrganizerCredentialRecord {
+            election_id: election_id.to_owned(),
+            organizer_verifier_hex: crate::organizer_verifier(
+                election_id,
+                &hex_decode(&owner).unwrap_or_default(),
+            ),
+            created_at_ms: 1,
+        })
+        .unwrap_or_else(|_| panic!("legacy capability"));
+    for step in ["freeze", "open-voting"] {
+        let (s, v) = organizer_call(
+            &routers.public,
+            "POST",
+            &format!("/api/v1/organizer/elections/{election_id}/{step}"),
+            None,
+            Some(&owner),
+        )
+        .await;
+        assert!(s.is_success(), "{step}: {s} {v}");
+    }
+    let stored = storage
+        .get_election(election_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("election"));
+    assert!(
+        matches!(
+            tari_cc_private_ballot_ballot::ElectionManifest::from_canonical_cbor(
+                &stored.manifest_cbor
+            ),
+            Ok(tari_cc_private_ballot_ballot::ElectionManifest::V1(_))
+        ),
+        "fixture must exercise the legacy V1 manifest branch"
+    );
+    let (s, v) = organizer_call(
+        &routers.public,
+        "GET",
+        &format!("/api/v1/organizer/elections/{election_id}"),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK, "{v}");
+    let (s, v) = organizer_call(
+        &routers.public,
+        "POST",
+        &format!("/api/v1/organizer/elections/{election_id}/close"),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK, "{v}");
 }

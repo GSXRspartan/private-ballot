@@ -2524,7 +2524,7 @@ fn do_freeze_registry(state: &AppState, id: &str) -> Result<Response, Response> 
         frozen_at_ms: now_ms,
         external_roster_commitment_hex: draft.external_roster_commitment_hex.clone(),
     };
-    let already_frozen = match state.storage.put_frozen_registry(frozen) {
+    let already_frozen = match state.storage.put_frozen_registry(frozen.clone()) {
         Ok(()) => false,
         Err(storage::StorageError::AlreadyFrozen) => true,
         Err(_) => {
@@ -2535,6 +2535,38 @@ fn do_freeze_registry(state: &AppState, id: &str) -> Result<Response, Response> 
             ));
         }
     };
+    // The committed row is authoritative. On a retry it was written by an
+    // earlier attempt; enrollment has been closed since then (storage refuses
+    // enrollment once a frozen row exists), so it must equal the registry just
+    // rebuilt from the enrolled keys. Fail closed on any divergence rather
+    // than silently freeze a ring that differs from acknowledged enrollments.
+    let committed = state
+        .storage
+        .get_frozen_registry(id)
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            )
+        })?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "frozen registry not found",
+            )
+        })?;
+    if committed.registry_cbor_hex != frozen.registry_cbor_hex
+        || committed.registry_commitment_hex != frozen.registry_commitment_hex
+        || committed.enrolled_count != frozen.enrolled_count
+    {
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "frozen_registry_inconsistent",
+            "the stored frozen registry does not match the enrolled credentials",
+        ));
+    }
     // Scrub enrollment linkage (slot_id and invitation_id from credentials).
     // This is also the retry path when the frozen row was already persisted by
     // an earlier attempt that failed before the state transition. Fail closed:
@@ -2603,52 +2635,27 @@ async fn admin_freeze_registry(
     }
 }
 
-fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
-    let draft = state
-        .storage
-        .get_election_draft(id)
-        .map_err(|_| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "service_unavailable",
-                "storage unavailable",
-            )
-        })?
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::NOT_FOUND,
-                "election_not_found",
-                "draft not found",
-            )
-        })?;
-    if draft.eligibility_state != "REGISTRY_FROZEN" {
-        return Err(error_response(
-            StatusCode::CONFLICT,
-            "invalid_state",
-            "registry must be frozen before opening voting",
-        ));
-    }
-    let frozen = state
-        .storage
-        .get_frozen_registry(id)
-        .map_err(|_| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "service_unavailable",
-                "storage unavailable",
-            )
-        })?
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "service_unavailable",
-                "frozen registry not found",
-            )
-        })?;
+/// Derives the canonical manifest that `do_open_voting` persists for a frozen
+/// draft. Shared with `check_organizer`, which uses it to prove that a persisted
+/// election really was opened from the organizer's own draft.
+fn manifest_for_frozen_draft(
+    id: &str,
+    draft: &storage::ElectionDraftRecord,
+    frozen: &storage::FrozenRegistryRecord,
+) -> Result<(ElectionManifest, Vec<u8>), Response> {
     // Reconstruct registry commitment from stored hex
     let commit_bytes: [u8; 32] = match hex_decode(&frozen.registry_commitment_hex) {
-        Ok(v) if v.len() == 32 => v.try_into().unwrap(),
-        _ => {
+        Ok(v) => match <[u8; 32]>::try_from(v.as_slice()) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "service_unavailable",
+                    "stored commitment invalid",
+                ));
+            }
+        },
+        Err(_) => {
             return Err(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "service_unavailable",
@@ -2717,17 +2724,6 @@ fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
         governance_source_revision: draft.governance_revision.clone(),
         proposal_question: draft.proposal_question.clone(),
     };
-    let manifest_v2 = if draft.proposal_question.is_empty() {
-        None
-    } else {
-        Some(ElectionManifestV2::new(manifest_input).map_err(|_| {
-            error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_election",
-                "manifest construction failed",
-            )
-        })?)
-    };
     let manifest = if draft.proposal_question.is_empty() {
         // Drafts written before V2 self-service creation are legacy V1. Their
         // canonical identity must not change during a later lifecycle action.
@@ -2767,7 +2763,13 @@ fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
             )
         })?)
     } else {
-        ElectionManifest::V2(manifest_v2.expect("V2 manifest is present for non-legacy drafts"))
+        ElectionManifest::V2(ElectionManifestV2::new(manifest_input).map_err(|_| {
+            error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_election",
+                "manifest construction failed",
+            )
+        })?)
     };
     let manifest_cbor = match manifest.to_canonical_cbor() {
         Ok(v) => v,
@@ -2779,6 +2781,53 @@ fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
             ));
         }
     };
+    Ok((manifest, manifest_cbor))
+}
+
+fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
+    let draft = state
+        .storage
+        .get_election_draft(id)
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            )
+        })?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::NOT_FOUND,
+                "election_not_found",
+                "draft not found",
+            )
+        })?;
+    if draft.eligibility_state != "REGISTRY_FROZEN" {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "registry must be frozen before opening voting",
+        ));
+    }
+    let frozen = state
+        .storage
+        .get_frozen_registry(id)
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            )
+        })?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "frozen registry not found",
+            )
+        })?;
+    let (manifest, manifest_cbor) = manifest_for_frozen_draft(id, &draft, &frozen)?;
+    let p = Blake3HashProviderV1;
     let registry_cbor = match hex_decode(&frozen.registry_cbor_hex) {
         Ok(v) => v,
         Err(_) => {
@@ -3442,6 +3491,51 @@ fn check_organizer(
         .ok_or_else(invalid)?;
     let verifier = organizer_verifier(election_id, &secret);
     if !token_equals(&verifier, &stored.organizer_verifier_hex) {
+        return Err(invalid());
+    }
+    // Ownership binding (AUDIT-01 hardening). Creation-time checks stop new
+    // id squatting, but a capability registered before that fix can still
+    // share an id with an admin-imported election. Organizer creation always
+    // writes the draft before the capability, so a capability holder's draft
+    // exists; when a persisted election also exists, it must be exactly the
+    // election `do_open_voting` derived from that frozen draft. A squatted
+    // draft can never satisfy this (it was never opened), so it fails closed
+    // with the same generic 401.
+    let unavailable = || {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "service_unavailable",
+            "storage unavailable",
+        )
+    };
+    let Some(election) = state.storage.get_election(election_id).map_err(|_| unavailable())?
+    else {
+        return Ok(());
+    };
+    let Some(draft) = state
+        .storage
+        .get_election_draft(election_id)
+        .map_err(|_| unavailable())?
+    else {
+        // Unreachable through the API (the draft is written first); only
+        // direct storage seeding produces it. Nothing to bind against.
+        return Ok(());
+    };
+    if draft.eligibility_state != "REGISTRY_FROZEN" {
+        return Err(invalid());
+    }
+    let frozen = state
+        .storage
+        .get_frozen_registry(election_id)
+        .map_err(|_| unavailable())?
+        .ok_or_else(invalid)?;
+    let (_, derived_manifest_cbor) =
+        manifest_for_frozen_draft(election_id, &draft, &frozen).map_err(|_| invalid())?;
+    let frozen_registry_cbor = hex_decode(&frozen.registry_cbor_hex).map_err(|_| invalid())?;
+    if derived_manifest_cbor != election.manifest_cbor
+        || frozen_registry_cbor != election.registry_cbor
+        || draft.candidate_cbor != election.candidate_cbor
+    {
         return Err(invalid());
     }
     Ok(())

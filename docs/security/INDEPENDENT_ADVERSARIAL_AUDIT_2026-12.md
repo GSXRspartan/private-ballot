@@ -16,6 +16,15 @@ published, no key was rotated, nothing was merged or force-pushed.
 
 ---
 
+> **Revision note (remediation round).** Superseded figures and status are
+> tracked in `docs/security/AUDIT_REMEDIATION_REVIEW_2026-12.md`. That review
+> replaced the 81 ms/proof estimate with measurements on the audit host
+> (21.8 ms/proof at ring 1024), found and fixed AUDIT-02b (freeze retry after a
+> partial failure) and an AUDIT-01 gap (capabilities squatted before the fix),
+> and added AUDIT-10 (request-size side channel). Reproduction-level prose for
+> findings that remain open was reduced in this public document; the
+> regression tests are the reference for reviewers.
+
 ## 1. Executive assessment
 
 The cryptographic core (Triptych ring-membership proofs, election-scoped
@@ -33,13 +42,12 @@ model**, and in **privacy claims about Hosted Mode**:
 * **HIGH (fixed on audit branch) AUDIT-01** — an unauthenticated Internet caller
   could obtain an organizer capability for any *admin-imported* election by
   "creating" a self-service election with the same id, and then **close the live
-  election** (reproduced: `200 OK {"state":"closed"}`). There is no reopen.
+  election**. There is no reopen.
 * **HIGH (fixed on audit branch) AUDIT-03** — every ballot submission, including
   undecodable junk, re-verified *every* stored Triptych proof while holding the
-  process-wide ingest lock. Reproduced: one 4-byte junk request after 5 accepted
-  ballots triggered 5 Triptych verifications. Using the repository's own measured
-  release figure (81 ms/proof at ring 1000) a single junk request against a
-  1,000-ballot election costs ≈81 s of serialized CPU and blocks ballot intake and
+  process-wide ingest lock. Measured on the audit host (ring 1024, 1,000 stored
+  ballots): 21.8 s of serialized CPU per undecodable request before the fix,
+  about 10 ms after it. While held, the lock blocks ballot intake and
   enrollment for **all** elections on the server.
 * **MEDIUM (fixed on audit branch) AUDIT-02** — registry freeze raced with
   enrollment: a voter could receive `201 Created` for enrollment and still be left
@@ -50,11 +58,11 @@ model**, and in **privacy claims about Hosted Mode**:
   ballot plaintext" and lists "ballot choices" as preserved content privacy. That is
   contradicted by the implementation: the TLS terminator (Cloudflare/Worker) sees the
   client IP and the plaintext choice in the same request.
-* **MEDIUM (open)** election-wide shared rate buckets allow voter lockout by junk
-  traffic (AUDIT-04); quadratic valid-ballot intake and CPU work on async runtime
-  threads (AUDIT-05); the Hosted voting page only checks the backend's registry
-  against the backend's own commitment, so a malicious operator/edge can serve a
-  per-voter shrunken ring (AUDIT-07).
+* **MEDIUM (open)** election-wide shared rate buckets (AUDIT-04); quadratic
+  valid-ballot intake and CPU work on async runtime threads (AUDIT-05, confirmed
+  by measurement after the AUDIT-03 fix); the Hosted voting page cannot detect a
+  substituted voter list (AUDIT-07); request size can reveal the choice to
+  network observers (AUDIT-10, added in the remediation round).
 
 **Release readiness:** not production-ready. Election integrity of *accepted*
 ballots is strong; availability, operator-trust and privacy-claim issues remain.
@@ -146,8 +154,8 @@ Rust — `crates/hosted/src/tests/independent_audit.rs` (in-process routers, rea
 |---|---|---|---|---|
 | 1 | `audit01_public_caller_cannot_squat_admin_imported_election` | no organizer capability for an election you did not create | **FAIL** (201) | pass |
 | 2 | `audit01b_admin_import_rejects_presquatted_organizer_id` | admin import must not hand an existing capability control | **FAIL** (201) | pass |
-| 3 | `audit01c_squatter_cannot_close_live_admin_imported_election` | unauthenticated caller cannot stop an election | **FAIL** (`200 {"state":"closed"}`) | pass |
-| 4 | `audit02_acknowledged_enrollment_is_never_dropped_by_concurrent_freeze` | 2xx enrollment ⇒ key in frozen ring; DB count == ring size | **FAIL** (201, ring has 1 entry) | pass |
+| 3 | `audit01c_squatter_cannot_close_live_admin_imported_election` | unauthenticated caller cannot stop an election | **FAIL** | pass |
+| 4 | `audit02_acknowledged_enrollment_is_never_dropped_by_concurrent_freeze` | 2xx enrollment ⇒ key in frozen ring; DB count == ring size | **FAIL** | pass |
 | 5 | `audit_proof_transplanted_onto_other_choice_is_rejected` | proof binds the exact payload | pass | pass |
 | 6 | `audit_linking_tag_substitution_and_proof_malleation_rejected` | tag swap / identity tag / bit flip / trailing byte rejected; no nullifier burn | pass | pass |
 | 7 | `audit_cross_election_replay_rejected_and_nullifiers_unlinkable` | no replay into sibling election with identical registry; nullifiers differ | pass | pass |
@@ -194,18 +202,19 @@ Previously the connector was covered only by source-string assertions
 * **Affected:** `crates/hosted/src/lib.rs` `organizer_create_election`, `admin_import`, `check_organizer`; `storage.rs` table separation (`elections` vs `election_drafts`/`organizer_credentials`).
 * **Invariant violated:** an organizer capability authorizes only an election created by its holder.
 * **Root cause:** `put_election_draft` and `put_organizer_credential` only check their own tables. An admin-imported election (documented operator path, `LOCAL_QUICKSTART.md`, `ELIGIBILITY_EXISTING_MODEL.md`) has an `elections` row and no draft/credential row, so `POST /api/v1/organizer/elections` with the same id succeeds and stores the attacker's verifier. All organizer routes then authorize against that verifier for the shared id. Reverse direction: a pre-squatted id was also accepted by `admin_import`.
-* **Reproduction:** tests 1–3. Baseline output: `squatter closed the election: 200 OK {"election_id":"hosted-synthetic-001","state":"closed"}`.
-* **Impact:** any Internet user can permanently stop voting in an admin-imported election (no reopen). For V1 imports finalize/descriptor paths are refused, so result forgery was not achieved; the attacker can also read slot/enrollment status endpoints for the id.
+* **Reproduction:** regression tests `audit01*` (fail on the original code).
+* **Impact:** any Internet user could permanently stop voting in an admin-imported election (no reopen). Result forgery was not achieved.
 * **Fix:** under `ingest_lock`, organizer creation refuses an id with an existing `elections` row or organizer credential; `admin_import` refuses an id with an existing draft or organizer credential (409 `election_exists`).
-* **Regression tests:** tests 1–3.
-* **Residual risk:** the check spans two tables outside one SQL transaction (serialized only within the single process). A unique namespace table or a single transaction is the durable fix. Existing deployments should be checked for organizer credentials whose id also exists as an imported election.
+* **Remediation round:** `check_organizer` now also binds a capability to the election opened from its own frozen draft, so capabilities squatted before the fix are rejected (`audit01d`); legacy V1 self-service elections keep control (`audit01e`).
+* **Regression tests:** `audit01`, `audit01b`, `audit01c`, `audit01d`, `audit01e`.
+* **Residual risk:** the creation check spans two tables outside one SQL transaction (serialized only within the single process). Existing deployments should run the read-only inspection in `deploy/staging/audit-2026-12-inspect.sql` against a verified backup.
 
 ### AUDIT-03 — HIGH — Unauthenticated full-ledger replay amplification on ballot intake (FIXED on audit branch)
 
 * **Affected:** `submit_ballot` → `LoadedElection::replay_ledger` (per-ballot non-batched Triptych verification) under the process-wide `ingest_lock`.
 * **Invariant violated:** bounded work per unauthenticated request; one election's traffic must not stall others.
-* **Reproduction:** test 14; baseline: `undecodable package: status=422 verifications=5 (ledger=5)`.
-* **Impact (quantified from repo data, `PRODUCTION_RELEASE_CRYPTO_PERFORMANCE.csv`: 81.042 ms individual verify at ring 1000):** each junk request ≈ N × 81 ms. At N = 1,000: ≈81 s per request while holding the lock that also gates enrollment and every other election. The per-election budget of 120/min admits ≈2.7 h of serialized work per minute.
+* **Reproduction:** `crates/hosted/tests/audit_replay_amplification.rs`.
+* **Impact (measured, see the remediation review §2):** each rejected request cost N verifications under the process-wide lock — 21.8 s at N = 1,000 with ring 1024 on the audit host.
 * **Fix:** verify the incoming package alone first (`verify_approval_ballot_packages_batch_v1` on one package — same check order/error codes as ingestion), then reject a stored nullifier from DB rows without crypto, and only then run the existing fail-closed replay before appending.
 * **Residual risk:** see AUDIT-05 (valid ballots still trigger a full replay).
 
@@ -213,9 +222,10 @@ Previously the connector was covered only by source-string assertions
 
 * **Affected:** `do_freeze_registry` (list credentials → build/persist registry → scrub → state CAS) ran without the lock that `enroll_voter` holds around `complete_enrollment`.
 * **Invariant violated:** acknowledged enrollment ⇒ membership of the frozen ring.
-* **Reproduction:** test 4 (delegating storage injects a concurrent enrollment between "read keys" and "persist registry"). Baseline: `voter 2 was acknowledged (201 Created) but is missing from the frozen registry (1 entries)`; enrolled rows (2) ≠ ring size (1).
+* **Reproduction:** `audit02` (deterministic) and `audit02c` (randomized, real SQLite).
 * **Impact:** the voter cannot produce a valid proof and gets no error at enrollment; organizer-visible `enrolled_count` disagrees with the ring. Triggered by normal timing, not only by an attacker.
 * **Fix:** hold `ingest_lock` for the whole freeze. With the fix the concurrent enrollment is answered `409 enrollment_closed`.
+* **Remediation round (AUDIT-02b):** a freeze that failed after persisting its frozen row left enrollment open, and the retry reused the stale row. Enrollment is now refused once a frozen row exists (inside the SQLite transaction), and the freeze fails closed if the committed row differs from the enrolled keys (`audit02b`).
 * **Residual risk:** relies on a single backend process. A multi-process deployment needs the state check and key read inside one `IMMEDIATE` SQLite transaction.
 
 ### AUDIT-06 — HIGH (privacy claim) — Hosted ballot choices are plaintext to the TLS terminator (OPEN)
@@ -223,27 +233,35 @@ Previously the connector was covered only by source-string assertions
 * **Affected:** `do_open_voting` creates manifests with `BallotConfidentialityV1::Public`; `submit_ballot` decodes the approval payload; `docs/hosted/HOSTED_MODE_THREAT_MODEL.md` lines 10, 23, 30.
 * **Contradicted claims:** "Cloudflare … must not see ballot plaintext (TLS + browser-side cryptography)"; "The hosted backend must NEVER need ballot plaintext"; content privacy "preserved" for "Ballot choices".
 * **Evidence:** code inspection (the ballot body is `{receipt_id, package_cbor_hex}` where the package contains the plaintext selection list; the backend tallies from it). Cloudflare terminates TLS and runs the Worker, so it observes client IP + plaintext choice in one request. Whether the VPS also receives the client IP (via `CF-Connecting-IP`/`X-Forwarded-For` forwarded by `buildUpstreamHeaders`, which copies all headers) is **unverified** here and needs a live staging check (HUMAN REQUIRED).
-* **Recommended fix:** immediately correct the threat model and the UI disclosure ("Cloudflare and the operator can link your network address to your choice"); longer term a confidential ballot mode (encrypt choices to an election key with threshold/verifiable decryption) or an OHTTP/Tor-style relay that separates IP from content. Strip `cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`, `true-client-ip` in the Worker before proxying.
+* **Status:** threat model, privacy disclosure and Hosted guide text corrected in the remediation round. Engineering and protocol options are analysed in the remediation review §3. Stripping forwarding headers would not remove Cloudflare's own view, because Cloudflare terminates TLS.
 * **Regression test:** none possible until a design decision; disclosure text test recommended.
 
 ### AUDIT-04 — MEDIUM — Election-wide shared rate buckets enable voter lockout (OPEN)
 
 * **Affected:** `AppState::check_rate` keys `(election_id, "transport" | "enroll" | "results-read" | "archive-read" | "anchor" | "organizer")` and `("__organizer_create__", "public")` — the "ip" slot is a constant.
-* **Reproduction:** test 13 (`--ignored`): with limit 5, five junk ballots make the legitimate voter's valid ballot return 429. The same applies to enrollment, and one global bucket throttles self-service election creation for everyone.
+* **Reproduction:** ignored test `audit04_junk_ballots_cannot_lock_out_a_legitimate_voter` (asserts the desired invariant). Enrollment and self-service creation use similarly shared buckets.
 * **Note:** the deployment checklist's "429 + Retry-After" is not implemented (no `Retry-After` header anywhere).
 * **Recommended fix:** have the Worker inject a keyed hash of the client address (e.g. HMAC(origin-token-derived key, CF-Connecting-IP), never the raw IP) and key buckets per (election, route, client-hash); keep the election-wide bucket only as a high ceiling; make cheap structural rejections not consume the valid-ballot budget. Configure the documented Cloudflare WAF rules (`PRODUCTION_DEPLOYMENT_CHECKLIST.md` §5 is "NOT STARTED").
 
 ### AUDIT-05 — MEDIUM — Quadratic intake cost and blocking CPU on async runtime (OPEN)
 
 * **Affected:** `submit_ballot` (valid ballots), `get_anchor_payload`, `organizer_get_election` (finalized identity), `do_store_finalized_transport_binding`, `do_derive_finalized_transport_binding`, `do_finalize` — all run non-batched full replays synchronously inside async handlers while holding `std::sync::Mutex` guards.
-* **Impact:** the k-th valid ballot costs k × ~81 ms (ring 1000); ballot 1,000 ≈ 81 s; total ≈ 11 h serialized for 1,000 voters. Tokio worker threads are blocked during replays, delaying `/health` and all other routes.
+* **Impact (measured after the AUDIT-03 fix):** the k-th valid ballot costs k verifications — 22.1 s at k ≈ 1,000 with ring 1024 on the audit host; about 3.0 h of serialized CPU to accept 1,000 ballots. Tokio worker threads are blocked during replays.
 * **Recommended fix:** keep an incremental, manifest-hash-guarded verified ledger for open elections (append after insert; invalidate on any storage error), use the existing batch verifier for replays, move CPU work to `spawn_blocking`, and narrow the lock to per-election.
 
 ### AUDIT-07 — MEDIUM — Hosted voting page trusts the server for the ring (OPEN, design)
 
 * **Affected:** `hosted-web/src/main.ts` "load" handler: `package_hash_hex` and `registry_commitment_hex` are recomputed from bytes served by the same backend and compared with values from the same response.
-* **Impact:** a malicious/compromised backend or edge can serve a voter a forked manifest whose ring contains only that voter and decoys, then identify the ballot (it would not count in the real election either, and the voter would not notice). The threat model row "Malicious organizer equivocates → package hashes/registry binding detect equivocation" holds only with an out-of-band comparison that the page does not perform. Because the operator also serves the JavaScript, Hosted Mode inherently trusts the operator for privacy; this should be stated rather than implied otherwise.
+* **Impact:** a malicious or compromised backend/edge can give a single voter an election package the voter cannot distinguish from the real one. The threat model's equivocation claim held only with an out-of-band comparison (corrected in the remediation round). Because the operator also serves the JavaScript, Hosted Mode inherently trusts the operator for privacy.
 * **Recommended fix:** carry the manifest hash (or registry commitment + eligible count) in the invitation/enrollment artifact and require a match before proving; show ring size and refuse below a floor; check the voter's own key is in the ring.
+
+### AUDIT-10 — MEDIUM — Request size can reveal the choice (OPEN, added in remediation round)
+
+Hosted ballot requests are unpadded, and the package embeds the selected option
+ids (for self-service elections, the option names). An on-path observer can
+therefore distinguish choices whose ids differ in length, or differing numbers
+of approvals, from encrypted traffic size. Recommended fix: client-side
+padding to a fixed bucket; the backend already ignores unknown JSON fields.
 
 ### AUDIT-08 — LOW — Receipt/invitation ids in request logs
 
@@ -328,7 +346,7 @@ finalize). Neither is a vulnerability; both reduce the value of "tests pass".
 
 ## 12. Recommended remediation order
 
-1. Merge and deploy AUDIT-01, AUDIT-03, AUDIT-02 fixes (small, tested). Query production/staging DBs: `SELECT o.election_id FROM organizer_credentials o JOIN elections e ON e.id = o.election_id LEFT JOIN election_drafts d ON d.election_id = o.election_id WHERE d.election_id IS NULL;` — any row is a squatted imported election.
+1. Merge and deploy the AUDIT-01, AUDIT-02/02b and AUDIT-03 fixes. Before deploying, run the read-only `deploy/staging/audit-2026-12-inspect.sql` against a verified backup copy (never the live file). *Correction:* the query originally printed here (`… WHERE d.election_id IS NULL`) was wrong — a squat made through organizer creation always has a draft, so that query would have returned nothing for real squats.
 2. Correct the Hosted threat model and disclosure (AUDIT-06); strip client-IP headers in the Worker.
 3. Per-client rate limiting + WAF (AUDIT-04).
 4. Incremental verified-ledger cache, batch replay, `spawn_blocking` (AUDIT-05).
@@ -344,3 +362,12 @@ finalize). Neither is a vulnerability; both reduce the value of "tests pass".
 * `crates/hosted/tests/audit_replay_amplification.rs` — process-isolated amplification test.
 * `hosted-web/test/audit-adversarial.test.mjs` — 11 edge/connector/fee tests.
 * This report. No README images, Mainnet evidence, security headers, or deployed infrastructure were changed.
+
+Remediation round (see `docs/security/AUDIT_REMEDIATION_REVIEW_2026-12.md`):
+
+* `crates/hosted/src/lib.rs` — organizer ownership binding in `check_organizer`; shared `manifest_for_frozen_draft`; freeze verifies the committed frozen row.
+* `crates/hosted/src/storage.rs` — enrollment refused once a frozen row exists (AUDIT-02b).
+* `crates/hosted/src/tests/independent_audit.rs` — 7 more tests (`audit01d`, `audit01e`, `audit02b`, `audit02c`, three AUDIT-03 tests).
+* `crates/hosted/tests/audit_intake_benchmark.rs` — manual release benchmark.
+* `deploy/staging/audit-2026-12-inspect.sql` — read-only inspection.
+* `docs/hosted/HOSTED_MODE_THREAT_MODEL.md`, `docs/hosted/PRIVACY_DISCLOSURE.md`, `hosted-web/src/guide.ts` — privacy-claim corrections.
