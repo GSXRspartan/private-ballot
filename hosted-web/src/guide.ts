@@ -194,6 +194,15 @@ app.innerHTML = hostedShell(`
       connection metadata such as IP address, timing, and request size to
       infrastructure operators.
     </p>
+
+    <p class="card-body">
+      Hosted ballots are public approval ballots: your choice is readable
+      inside the HTTPS request. Cloudflare and the hosted operator terminate
+      that connection, so they can see your choice together with your IP
+      address and the time you voted. The size of the request can also differ
+      between choices. Hosted Mode does not keep your vote private from its
+      operators; use the Desktop application over Tor when that matters.
+    </p>
   </section>
 
   <section class="card">
@@ -228,7 +237,8 @@ app.innerHTML = hostedShell(`
 
       <li>
         <strong>Hosted Mode is not Tor-equivalent.</strong>
-        Cloudflare/VPS infrastructure may observe connection metadata.
+        Cloudflare/VPS infrastructure may observe connection metadata and,
+        because hosted ballots are not encrypted to the election, your choice.
       </li>
 
       <li>

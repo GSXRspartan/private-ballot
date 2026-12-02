@@ -722,6 +722,12 @@ impl HostedStorage for InMemoryStorage {
         if draft.eligibility_state != "ENROLLMENT_OPEN" {
             return Ok(EnrollmentCompletion::EnrollmentClosed);
         }
+        // A persisted frozen registry means a freeze has begun (and may be
+        // awaiting retry): the ring is fixed, so no further enrollment may be
+        // acknowledged.
+        if self.get_frozen_registry(election_id)?.is_some() {
+            return Ok(EnrollmentCompletion::EnrollmentClosed);
+        }
         let invitation = match self.get_invitation_by_verifier(verifier_hex)? {
             Some(invitation) => invitation,
             None => return Ok(EnrollmentCompletion::InvitationNotFound),
@@ -1740,6 +1746,19 @@ impl HostedStorage for SqliteStorage {
             return Ok(EnrollmentCompletion::ElectionNotFound);
         };
         if state != "ENROLLMENT_OPEN" {
+            return Ok(EnrollmentCompletion::EnrollmentClosed);
+        }
+        // Checked inside the same IMMEDIATE transaction: once a frozen
+        // registry row exists the ring is fixed, even if the state transition
+        // of that freeze has not committed yet (partial freeze awaiting retry).
+        let freeze_started: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM frozen_registries WHERE election_id = ?1)",
+                params![election_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| StorageError::Db)?;
+        if freeze_started {
             return Ok(EnrollmentCompletion::EnrollmentClosed);
         }
         let invitation: Option<InvitationRecord> = tx.query_row(

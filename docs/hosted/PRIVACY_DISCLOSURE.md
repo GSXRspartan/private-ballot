@@ -16,6 +16,15 @@ Used verbatim by the Hosted Mode page. Do not soften these statements.
 
 - Hosted Mode is **NOT network-anonymous**. Desktop/Tor remains the
   stronger privacy mode.
+- Hosted ballots are **public approval ballots**: your choice is readable
+  inside the HTTPS request. Cloudflare and the hosted operator terminate that
+  connection, so they can see **your choice together with your IP address and
+  the time you voted**. Hosted Mode does not keep your vote private from its
+  operators. Stripping forwarding headers at the edge would not change this,
+  because Cloudflare itself receives the connection.
+- Request size can differ between choices (option names have different
+  lengths and hosted requests are not padded), so an on-path observer of
+  your connection may be able to infer your choice from traffic size.
 - Your network provider, Cloudflare, and the VPS can observe **transport
   metadata**: your IP address, request timing, request sizes, and which
   election you interacted with.
@@ -33,6 +42,7 @@ Used verbatim by the Hosted Mode page. Do not soften these statements.
 ## What the staging operator sees
 
 - Backend logs: method, path, status, duration only.
-- Database: public election data + accepted ballot packages + receipts.
+- Database: public election data + accepted ballot packages (including the
+  plaintext choices) + receipts.
 - Nothing else. No voter secret can appear in either; a storage test
   (`stored_ballot_does_not_contain_voter_secret`) guards this.

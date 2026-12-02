@@ -97,7 +97,7 @@ use tari_cc_private_ballot_tally::ApprovalTally;
 use tari_cc_private_ballot_transport_gateway::finalized_transport_archive_binding_from_accepted_digests_v1;
 use tari_cc_private_ballot_verifier::{
     BallotAcceptanceLedger, build_tari_triptych_verifier_from_registry_v1,
-    ingest_approval_ballot_package_v1,
+    ingest_approval_ballot_package_v1, verify_approval_ballot_packages_batch_v1,
 };
 
 pub use tari_cc_private_ballot_deployment_registry as deployment_registry;
@@ -897,10 +897,6 @@ async fn submit_ballot(
             "receipt id already used with a different envelope",
         );
     }
-    let (mut ledger, existing_ballots) = match loaded.replay_ledger(state.storage.as_ref()) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let lifecycle = match loaded.open_lifecycle() {
         Ok(v) => v,
         Err(r) => return r,
@@ -916,42 +912,74 @@ async fn submit_ballot(
             );
         }
     };
-    let before = ledger.len();
-    match ingest_approval_ballot_package_v1(
-        &package,
+    let rejection = |code: ValidationCode| match code {
+        ValidationCode::DuplicateNullifier => error_response(
+            StatusCode::CONFLICT,
+            "duplicate_nullifier",
+            "nullifier already counted",
+        ),
+        ValidationCode::WrongManifestHash => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "wrong_election",
+            "ballot is bound to a different election",
+        ),
+        ValidationCode::ElectionNotOpen => error_response(
+            StatusCode::CONFLICT,
+            "election_closed",
+            "election is not open for ballots",
+        ),
+        _ => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "ballot_invalid",
+            "ballot verification failed",
+        ),
+    };
+    // Verify the incoming package on its own first (decode, manifest binding,
+    // payload limits, Triptych proof). A request that cannot add a ballot must
+    // never cost a re-verification of every stored proof under the
+    // process-wide lock (audit AUDIT-03). The check order and error codes are
+    // those of `ingest_approval_ballot_package_v1`.
+    let incoming = match verify_approval_ballot_packages_batch_v1(
+        &[package.as_slice()],
         &loaded.manifest,
         &loaded.candidates,
-        &lifecycle,
-        &mut ledger,
         &p,
         &verifier,
-    ) {
-        Ok(()) => {}
-        Err(e) => {
-            let code = e.code();
-            return match code {
-                ValidationCode::DuplicateNullifier => error_response(
-                    StatusCode::CONFLICT,
-                    "duplicate_nullifier",
-                    "nullifier already counted",
-                ),
-                ValidationCode::WrongManifestHash => error_response(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "wrong_election",
-                    "ballot is bound to a different election",
-                ),
-                ValidationCode::ElectionNotOpen => error_response(
-                    StatusCode::CONFLICT,
-                    "election_closed",
-                    "election is not open for ballots",
-                ),
-                _ => error_response(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "ballot_invalid",
-                    "ballot verification failed",
-                ),
-            };
+    )
+    .pop()
+    {
+        Some(Ok(verified)) => verified,
+        Some(Err(e)) => return rejection(e.code()),
+        None => return rejection(ValidationCode::InvalidData),
+    };
+    // A proof-authenticated nullifier that is already stored is a re-vote:
+    // reject it from the stored rows without any cryptographic replay.
+    match state.storage.list_ballots(&id) {
+        Ok(stored) => {
+            if stored
+                .iter()
+                .any(|b| b.nullifier.as_slice() == incoming.nullifier().as_bytes())
+            {
+                return rejection(ValidationCode::DuplicateNullifier);
+            }
         }
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            );
+        }
+    }
+    // Only a new, valid ballot pays for the full fail-closed replay of the
+    // stored ledger before it is appended.
+    let (mut ledger, existing_ballots) = match loaded.replay_ledger(state.storage.as_ref()) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let before = ledger.len();
+    if let Err(e) = ledger.accept_verified(&lifecycle, incoming) {
+        return rejection(e.code());
     }
     if ledger.len() != before + 1 {
         return error_response(
@@ -2387,6 +2415,14 @@ async fn admin_enrollment_status(
 }
 
 fn do_freeze_registry(state: &AppState, id: &str) -> Result<Response, Response> {
+    // Enrollment completes under `ingest_lock`. Holding it for the whole
+    // freeze makes "read enrolled keys -> persist registry -> leave
+    // ENROLLMENT_OPEN" atomic with respect to enrollment, so a voter can never
+    // be acknowledged as enrolled after the key list was read and then be
+    // silently missing from the frozen ring (audit AUDIT-02). This relies on
+    // the single-process deployment; a multi-process deployment needs the
+    // state check and registry read in one storage transaction.
+    let _freeze_guard = state.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
     let draft = state
         .storage
         .get_election_draft(id)
@@ -2488,7 +2524,7 @@ fn do_freeze_registry(state: &AppState, id: &str) -> Result<Response, Response> 
         frozen_at_ms: now_ms,
         external_roster_commitment_hex: draft.external_roster_commitment_hex.clone(),
     };
-    let already_frozen = match state.storage.put_frozen_registry(frozen) {
+    let already_frozen = match state.storage.put_frozen_registry(frozen.clone()) {
         Ok(()) => false,
         Err(storage::StorageError::AlreadyFrozen) => true,
         Err(_) => {
@@ -2499,6 +2535,38 @@ fn do_freeze_registry(state: &AppState, id: &str) -> Result<Response, Response> 
             ));
         }
     };
+    // The committed row is authoritative. On a retry it was written by an
+    // earlier attempt; enrollment has been closed since then (storage refuses
+    // enrollment once a frozen row exists), so it must equal the registry just
+    // rebuilt from the enrolled keys. Fail closed on any divergence rather
+    // than silently freeze a ring that differs from acknowledged enrollments.
+    let committed = state
+        .storage
+        .get_frozen_registry(id)
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            )
+        })?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "frozen registry not found",
+            )
+        })?;
+    if committed.registry_cbor_hex != frozen.registry_cbor_hex
+        || committed.registry_commitment_hex != frozen.registry_commitment_hex
+        || committed.enrolled_count != frozen.enrolled_count
+    {
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "frozen_registry_inconsistent",
+            "the stored frozen registry does not match the enrolled credentials",
+        ));
+    }
     // Scrub enrollment linkage (slot_id and invitation_id from credentials).
     // This is also the retry path when the frozen row was already persisted by
     // an earlier attempt that failed before the state transition. Fail closed:
@@ -2567,52 +2635,27 @@ async fn admin_freeze_registry(
     }
 }
 
-fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
-    let draft = state
-        .storage
-        .get_election_draft(id)
-        .map_err(|_| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "service_unavailable",
-                "storage unavailable",
-            )
-        })?
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::NOT_FOUND,
-                "election_not_found",
-                "draft not found",
-            )
-        })?;
-    if draft.eligibility_state != "REGISTRY_FROZEN" {
-        return Err(error_response(
-            StatusCode::CONFLICT,
-            "invalid_state",
-            "registry must be frozen before opening voting",
-        ));
-    }
-    let frozen = state
-        .storage
-        .get_frozen_registry(id)
-        .map_err(|_| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "service_unavailable",
-                "storage unavailable",
-            )
-        })?
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "service_unavailable",
-                "frozen registry not found",
-            )
-        })?;
+/// Derives the canonical manifest that `do_open_voting` persists for a frozen
+/// draft. Shared with `check_organizer`, which uses it to prove that a persisted
+/// election really was opened from the organizer's own draft.
+fn manifest_for_frozen_draft(
+    id: &str,
+    draft: &storage::ElectionDraftRecord,
+    frozen: &storage::FrozenRegistryRecord,
+) -> Result<(ElectionManifest, Vec<u8>), Response> {
     // Reconstruct registry commitment from stored hex
     let commit_bytes: [u8; 32] = match hex_decode(&frozen.registry_commitment_hex) {
-        Ok(v) if v.len() == 32 => v.try_into().unwrap(),
-        _ => {
+        Ok(v) => match <[u8; 32]>::try_from(v.as_slice()) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "service_unavailable",
+                    "stored commitment invalid",
+                ));
+            }
+        },
+        Err(_) => {
             return Err(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "service_unavailable",
@@ -2681,17 +2724,6 @@ fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
         governance_source_revision: draft.governance_revision.clone(),
         proposal_question: draft.proposal_question.clone(),
     };
-    let manifest_v2 = if draft.proposal_question.is_empty() {
-        None
-    } else {
-        Some(ElectionManifestV2::new(manifest_input).map_err(|_| {
-            error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_election",
-                "manifest construction failed",
-            )
-        })?)
-    };
     let manifest = if draft.proposal_question.is_empty() {
         // Drafts written before V2 self-service creation are legacy V1. Their
         // canonical identity must not change during a later lifecycle action.
@@ -2731,7 +2763,13 @@ fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
             )
         })?)
     } else {
-        ElectionManifest::V2(manifest_v2.expect("V2 manifest is present for non-legacy drafts"))
+        ElectionManifest::V2(ElectionManifestV2::new(manifest_input).map_err(|_| {
+            error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_election",
+                "manifest construction failed",
+            )
+        })?)
     };
     let manifest_cbor = match manifest.to_canonical_cbor() {
         Ok(v) => v,
@@ -2743,6 +2781,53 @@ fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
             ));
         }
     };
+    Ok((manifest, manifest_cbor))
+}
+
+fn do_open_voting(state: &AppState, id: &str) -> Result<Response, Response> {
+    let draft = state
+        .storage
+        .get_election_draft(id)
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            )
+        })?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::NOT_FOUND,
+                "election_not_found",
+                "draft not found",
+            )
+        })?;
+    if draft.eligibility_state != "REGISTRY_FROZEN" {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "registry must be frozen before opening voting",
+        ));
+    }
+    let frozen = state
+        .storage
+        .get_frozen_registry(id)
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            )
+        })?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "frozen registry not found",
+            )
+        })?;
+    let (manifest, manifest_cbor) = manifest_for_frozen_draft(id, &draft, &frozen)?;
+    let p = Blake3HashProviderV1;
     let registry_cbor = match hex_decode(&frozen.registry_cbor_hex) {
         Ok(v) => v,
         Err(_) => {
@@ -3236,6 +3321,30 @@ async fn admin_import(
         state: "open".to_owned(),
         manifest_hash_hex: mh,
     };
+    // An id already owned by a draft or a self-service organizer capability
+    // must not be imported: the earlier capability would otherwise control the
+    // imported election (audit AUDIT-01). Serialized with organizer creation.
+    let _id_guard = state.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
+    match (
+        state.storage.get_election_draft(&req.election_id),
+        state.storage.get_organizer_credential(&req.election_id),
+    ) {
+        (Ok(None), Ok(None)) => {}
+        (Ok(_), Ok(_)) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "election_exists",
+                "an election or organizer capability already uses this id",
+            );
+        }
+        _ => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            );
+        }
+    }
     match state.storage.put_election(record) {
         Ok(()) => (
             StatusCode::CREATED,
@@ -3382,6 +3491,51 @@ fn check_organizer(
         .ok_or_else(invalid)?;
     let verifier = organizer_verifier(election_id, &secret);
     if !token_equals(&verifier, &stored.organizer_verifier_hex) {
+        return Err(invalid());
+    }
+    // Ownership binding (AUDIT-01 hardening). Creation-time checks stop new
+    // id squatting, but a capability registered before that fix can still
+    // share an id with an admin-imported election. Organizer creation always
+    // writes the draft before the capability, so a capability holder's draft
+    // exists; when a persisted election also exists, it must be exactly the
+    // election `do_open_voting` derived from that frozen draft. A squatted
+    // draft can never satisfy this (it was never opened), so it fails closed
+    // with the same generic 401.
+    let unavailable = || {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "service_unavailable",
+            "storage unavailable",
+        )
+    };
+    let Some(election) = state.storage.get_election(election_id).map_err(|_| unavailable())?
+    else {
+        return Ok(());
+    };
+    let Some(draft) = state
+        .storage
+        .get_election_draft(election_id)
+        .map_err(|_| unavailable())?
+    else {
+        // Unreachable through the API (the draft is written first); only
+        // direct storage seeding produces it. Nothing to bind against.
+        return Ok(());
+    };
+    if draft.eligibility_state != "REGISTRY_FROZEN" {
+        return Err(invalid());
+    }
+    let frozen = state
+        .storage
+        .get_frozen_registry(election_id)
+        .map_err(|_| unavailable())?
+        .ok_or_else(invalid)?;
+    let (_, derived_manifest_cbor) =
+        manifest_for_frozen_draft(election_id, &draft, &frozen).map_err(|_| invalid())?;
+    let frozen_registry_cbor = hex_decode(&frozen.registry_cbor_hex).map_err(|_| invalid())?;
+    if derived_manifest_cbor != election.manifest_cbor
+        || frozen_registry_cbor != election.registry_cbor
+        || draft.candidate_cbor != election.candidate_cbor
+    {
         return Err(invalid());
     }
     Ok(())
@@ -3804,6 +3958,33 @@ async fn organizer_create_election(
             );
         }
     };
+    // The draft and the capability verifier live in separate tables from the
+    // `elections` table that admin-imported elections occupy. Without this
+    // cross-table check an unauthenticated caller could register a draft and
+    // an organizer capability under the id of an admin-imported election and
+    // then close/finalize it through the organizer plane (audit AUDIT-01).
+    // The ingest lock serializes this check with `admin_import`.
+    let _id_guard = state.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
+    match (
+        state.storage.get_election(&req.election_id),
+        state.storage.get_organizer_credential(&req.election_id),
+    ) {
+        (Ok(None), Ok(None)) => {}
+        (Ok(_), Ok(_)) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "election_exists",
+                "an election with this id already exists",
+            );
+        }
+        _ => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "storage unavailable",
+            );
+        }
+    }
     let now_ms = now_ms();
     let draft = storage::ElectionDraftRecord {
         election_id: req.election_id.clone(),
