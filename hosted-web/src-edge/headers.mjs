@@ -56,6 +56,13 @@ export function normalizeClientAddress(raw) {
     groups = ip.split(":");
   }
   if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  // IPv4-mapped written in hex (::ffff:cb00:7107) is the same host as the
+  // dotted form; without this every such address would share the ::/64 bucket.
+  if (groups.slice(0, 5).every((g) => Number.parseInt(g, 16) === 0) && Number.parseInt(groups[5], 16) === 0xffff) {
+    const hi = Number.parseInt(groups[6], 16);
+    const lo = Number.parseInt(groups[7], 16);
+    return `v4:${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  }
   return `v6:${groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}`;
 }
 

@@ -3699,6 +3699,14 @@ async fn admin_import(
 }
 
 fn do_close(state: &AppState, id: &str) -> Result<Response, Response> {
+    // Closing must be serialized with ballot intake. Intake re-checks that the
+    // election is `open` under `ingest_lock` but commits afterwards; without
+    // this lock a close could land between that check and the insert, storing
+    // a ballot (and issuing a receipt) in an election that was already
+    // acknowledged as closed, which finalization could then miss or include
+    // depending on timing. (Independent review of 386c844; the window also
+    // existed before the optimization.)
+    let _guard = state.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
     match state.storage.set_election_state(id, "open", "closed") {
         Ok(true) => {
             Ok(Json(serde_json::json!({"election_id": id, "state": "closed"})).into_response())
