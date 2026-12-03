@@ -97,7 +97,7 @@ use tari_cc_private_ballot_tally::ApprovalTally;
 use tari_cc_private_ballot_transport_gateway::finalized_transport_archive_binding_from_accepted_digests_v1;
 use tari_cc_private_ballot_verifier::{
     BallotAcceptanceLedger, build_tari_triptych_verifier_from_registry_v1,
-    ingest_approval_ballot_package_v1, verify_approval_ballot_packages_batch_v1,
+    verify_approval_ballot_packages_batch_v1,
 };
 
 pub use tari_cc_private_ballot_deployment_registry as deployment_registry;
@@ -449,6 +449,20 @@ pub const RATE_MAP_MAX_ENTRIES: usize = 4096;
 /// ledger stays valid until the election row itself changes (guarded by the
 /// stored manifest hash on every hit).
 pub const LEDGER_CACHE_MAX_ELECTIONS: usize = 16;
+/// Header the Cloudflare Worker injects with an opaque, keyed hash of the
+/// connecting client address (never the address itself). Honoured ONLY when an
+/// origin token is configured and was just verified, so a direct caller of the
+/// origin cannot choose its own bucket.
+pub const CLIENT_BUCKET_HEADER: &str = "x-private-ballot-client";
+/// Hard cap on distinct per-client buckets (bounded memory under address churn).
+pub const CLIENT_RATE_MAP_MAX_ENTRIES: usize = 16_384;
+/// The per-election bucket becomes a shared CEILING this many times the
+/// per-client limit for requests carrying a trusted client id: one client can
+/// consume at most one client-limit's worth of it, so it takes this many
+/// distinct clients to exhaust an election's allowance.
+pub const ELECTION_CEILING_MULTIPLIER: u32 = 16;
+/// Stored ballots verified together per shared batch during replay.
+const REPLAY_BATCH_SIZE: usize = 16;
 
 pub struct AppState {
     pub config: HostedConfig,
@@ -457,6 +471,51 @@ pub struct AppState {
     pub rate: Mutex<HashMap<(String, String), (u64, u32)>>,
     pub verified_ledger_cache:
         Mutex<HashMap<String, (String, BallotAcceptanceLedger, Vec<storage::BallotRecord>)>>,
+    /// Verified ledgers of OPEN elections, advanced after each committed
+    /// ballot. Only ever consulted under `ingest_lock`, and only trusted when
+    /// the stored ballot rows still equal, byte for byte, the rows the ledger
+    /// was verified from.
+    open_ledger_cache: Mutex<HashMap<String, OpenLedgerEntry>>,
+    /// Per-(client, route class) buckets for requests with a trusted client id.
+    client_rate: Mutex<HashMap<(String, &'static str), (u64, u32)>>,
+    /// Ballot-intake jobs currently admitted (running or waiting for the
+    /// ingest lock). Bounds blocking-pool threads and concurrent CPU-bound
+    /// proof verification.
+    intake_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    /// Maximum admitted intake jobs; excess requests are refused with 503
+    /// before any proof verification.
+    pub intake_max_inflight: usize,
+}
+
+/// RAII admission permit: released on normal return, early return, panic
+/// unwinding inside the blocking job, or cancellation of the request future
+/// (the permit is owned by the blocking closure, which always runs to drop).
+struct IntakePermit(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for IntakePermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Default admission limit: twice the CPU parallelism, at least 4.
+pub fn default_intake_max_inflight() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .saturating_mul(2)
+        .max(4)
+}
+
+tokio::task_local! {
+    /// Set by `client_rate_middleware` for requests carrying a trusted client
+    /// id; selects the high election-wide ceiling in `check_rate`.
+    static CLIENT_ATTRIBUTED: bool;
+}
+
+struct OpenLedgerEntry {
+    manifest_hash_hex: String,
+    ledger: BallotAcceptanceLedger,
+    ballots: Vec<storage::BallotRecord>,
 }
 impl AppState {
     pub fn new(config: HostedConfig, storage: Arc<dyn HostedStorage>) -> Self {
@@ -466,7 +525,36 @@ impl AppState {
             ingest_lock: Mutex::new(()),
             rate: Mutex::new(HashMap::new()),
             verified_ledger_cache: Mutex::new(HashMap::new()),
+            open_ledger_cache: Mutex::new(HashMap::new()),
+            client_rate: Mutex::new(HashMap::new()),
+            intake_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            intake_max_inflight: default_intake_max_inflight(),
         }
+    }
+    fn try_admit_intake(&self) -> Option<IntakePermit> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let prev = self.intake_inflight.fetch_add(1, SeqCst);
+        if prev >= self.intake_max_inflight {
+            self.intake_inflight.fetch_sub(1, SeqCst);
+            return None;
+        }
+        Some(IntakePermit(self.intake_inflight.clone()))
+    }
+    fn take_open_ledger(&self, election_id: &str) -> Option<OpenLedgerEntry> {
+        self.open_ledger_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(election_id)
+    }
+    fn put_open_ledger(&self, election_id: &str, entry: OpenLedgerEntry) {
+        let mut cache = self
+            .open_ledger_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= LEDGER_CACHE_MAX_ELECTIONS && !cache.contains_key(election_id) {
+            cache.clear();
+        }
+        cache.insert(election_id.to_owned(), entry);
     }
     fn check_rate(&self, election_id: &str, ip: &str) -> bool {
         let now = std::time::SystemTime::now()
@@ -505,8 +593,124 @@ impl AppState {
             *entry = (now, 0);
         }
         entry.1 += 1;
-        entry.1 <= self.config.rate_limit_per_minute
+        // Requests with a trusted client id are already limited per client by
+        // `client_rate_middleware`; the election-wide bucket is then only a
+        // high ceiling. Unattributed requests keep the original limit.
+        let attributed = CLIENT_ATTRIBUTED.try_with(|v| *v).unwrap_or(false);
+        let limit = if attributed {
+            self.config
+                .rate_limit_per_minute
+                .saturating_mul(ELECTION_CEILING_MULTIPLIER)
+        } else {
+            self.config.rate_limit_per_minute
+        };
+        entry.1 <= limit
     }
+
+    /// Per-client fixed-window check. Returns `Err(retry_after_secs)` when the
+    /// client is over its limit for this route class. Memory is hard-bounded:
+    /// at the cap, expired buckets go first, then the oldest quarter.
+    fn check_client_rate(&self, client: &str, class: &'static str) -> Result<(), u64> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut guard = self.client_rate.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= CLIENT_RATE_MAP_MAX_ENTRIES {
+            guard.retain(|_, (ts, _)| now.saturating_sub(*ts) < 60);
+            if guard.len() >= CLIENT_RATE_MAP_MAX_ENTRIES {
+                let mut stamps: Vec<u64> = guard.values().map(|(ts, _)| *ts).collect();
+                let cut = stamps.len() / 4;
+                let (_, threshold, _) = stamps.select_nth_unstable(cut);
+                let threshold = *threshold;
+                guard.retain(|_, (ts, _)| *ts > threshold);
+                // Pathological equal-timestamp case: the bound must still hold.
+                if guard.len() >= CLIENT_RATE_MAP_MAX_ENTRIES {
+                    guard.clear();
+                }
+            }
+        }
+        let entry = guard.entry((client.to_owned(), class)).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= 60 {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        if entry.1 <= self.config.rate_limit_per_minute {
+            Ok(())
+        } else {
+            Err(60_u64.saturating_sub(now.saturating_sub(entry.0)).max(1))
+        }
+    }
+}
+
+fn route_class(method: &axum::http::Method, path: &str) -> &'static str {
+    if path.ends_with("/ballots") && *method == axum::http::Method::POST {
+        "ballot"
+    } else if path.ends_with("/enroll") && *method == axum::http::Method::POST {
+        "enroll"
+    } else if path.starts_with("/api/v1/organizer/") {
+        "organizer"
+    } else {
+        "read"
+    }
+}
+
+fn trusted_client_id(config: &HostedConfig, headers: &HeaderMap) -> Option<String> {
+    // The id is trustworthy only because the origin token proves the request
+    // came through our Worker, which strips any client-supplied copy.
+    config.origin_token.as_ref()?;
+    let value = headers.get(CLIENT_BUCKET_HEADER)?.to_str().ok()?;
+    let valid = value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    valid.then(|| value.to_owned())
+}
+
+fn rate_limited_response(retry_after_secs: u64) -> Response {
+    let mut response = error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "rate limit exceeded",
+    );
+    if let Ok(v) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string()) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("retry-after"), v);
+    }
+    response
+}
+
+/// Per-client rate limiting for the public plane (AUDIT-04). Runs after the
+/// origin-token check. Requests without a trusted client id are untouched here
+/// and keep the original per-election limit inside the handlers.
+async fn client_rate_middleware(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.uri().path() == "/health" {
+        return next.run(request).await;
+    }
+    let Some(client) = trusted_client_id(&state.config, request.headers()) else {
+        return next.run(request).await;
+    };
+    let class = route_class(request.method(), request.uri().path());
+    if let Err(retry_after) = state.check_client_rate(&client, class) {
+        return rate_limited_response(retry_after);
+    }
+    let mut response = CLIENT_ATTRIBUTED.scope(true, next.run(request)).await;
+    if response.status() == StatusCode::TOO_MANY_REQUESTS
+        && !response.headers().contains_key("retry-after")
+    {
+        // Handler-level (election ceiling) rejection: windows are 60 s.
+        if let Ok(v) = axum::http::HeaderValue::from_str("60") {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("retry-after"), v);
+        }
+    }
+    response
 }
 
 /// Replays the stored ballots of one FINALIZED election with full Triptych
@@ -667,6 +871,26 @@ impl LoadedElection {
                 "storage unavailable",
             )
         })?;
+        let ledger = self.replay_ballots(&ballots)?;
+        Ok((ledger, ballots))
+    }
+    /// Fail-closed replay of already-listed stored ballots into a fresh
+    /// ledger. Proofs are verified with the shared batch verifier in chunks
+    /// (identical accept condition to one-by-one ingestion, see
+    /// `verify_approval_ballot_packages_batch_v1`); ordered ledger acceptance
+    /// (first-valid-nullifier) is still applied sequentially in stored order,
+    /// and ANY failing stored ballot fails the whole replay.
+    fn replay_ballots(
+        &self,
+        ballots: &[storage::BallotRecord],
+    ) -> Result<BallotAcceptanceLedger, Response> {
+        let replay_failed = || {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "stored ballot failed replay",
+            )
+        };
         let lifecycle = self.open_lifecycle()?;
         let p = Blake3HashProviderV1;
         let verifier =
@@ -678,25 +902,26 @@ impl LoadedElection {
                 )
             })?;
         let mut ledger = BallotAcceptanceLedger::new();
-        for b in &ballots {
-            ingest_approval_ballot_package_v1(
-                &b.package_cbor,
+        for chunk in ballots.chunks(REPLAY_BATCH_SIZE) {
+            let packages: Vec<&[u8]> = chunk.iter().map(|b| b.package_cbor.as_slice()).collect();
+            let results = verify_approval_ballot_packages_batch_v1(
+                &packages,
                 &self.manifest,
                 &self.candidates,
-                &lifecycle,
-                &mut ledger,
                 &p,
                 &verifier,
-            )
-            .map_err(|_| {
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "service_unavailable",
-                    "stored ballot failed replay",
-                )
-            })?;
+            );
+            if results.len() != chunk.len() {
+                return Err(replay_failed());
+            }
+            for result in results {
+                let verified = result.map_err(|_| replay_failed())?;
+                ledger
+                    .accept_verified(&lifecycle, verified)
+                    .map_err(|_| replay_failed())?;
+            }
         }
-        Ok((ledger, ballots))
+        Ok(ledger)
     }
 }
 
@@ -851,68 +1076,39 @@ async fn submit_ballot(
         );
     }
 
-    let _guard = state.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let loaded = match LoadedElection::load(state.storage.as_ref(), &id) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    if loaded.record.state != "open" {
-        return error_response(
-            StatusCode::CONFLICT,
-            "election_closed",
-            "election is not open for ballots",
+    // All remaining work is CPU- and lock-bound (Triptych verification, SQLite,
+    // the process-wide ingest lock). Run it off the async worker threads so a
+    // slow ballot cannot stall unrelated requests (AUDIT-05).
+    let Some(permit) = state.try_admit_intake() else {
+        let mut response = error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "intake_busy",
+            "ballot intake is busy; retry shortly",
         );
-    }
-    let env_hash = envelope_hash_hex(&package);
-    if let Some(existing) = state
-        .storage
-        .get_ballot_by_receipt(&id, &req.receipt_id)
-        .ok()
-        .flatten()
+        response.headers_mut().insert(
+            HeaderName::from_static("retry-after"),
+            axum::http::HeaderValue::from_static("1"),
+        );
+        return response;
+    };
+    let worker_state = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        submit_ballot_blocking(&worker_state, &id, &req.receipt_id, &package)
+    })
+    .await
     {
-        if existing.envelope_hash_hex == env_hash {
-            let body = ReceiptBody {
-                election_id: id.clone(),
-                receipt_id: req.receipt_id.clone(),
-                stable_receipt: receipt_id_for(&id, &req.receipt_id, &env_hash),
-                envelope_hash_hex: env_hash,
-                nullifier_hex: hex_encode(&existing.nullifier),
-                status: "accepted",
-                replay: true,
-                seq: existing.seq,
-            };
-            return (
-                StatusCode::OK,
-                [(
-                    HeaderName::from_static("cache-control"),
-                    "private, no-store",
-                )],
-                Json(body),
-            )
-                .into_response();
-        }
-        return error_response(
-            StatusCode::CONFLICT,
-            "duplicate_receipt",
-            "receipt id already used with a different envelope",
-        );
+        Ok(response) => response,
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "service_unavailable",
+            "ballot intake failed",
+        ),
     }
-    let lifecycle = match loaded.open_lifecycle() {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let p = Blake3HashProviderV1;
-    let verifier = match build_tari_triptych_verifier_from_registry_v1(&loaded.registry, &p) {
-        Ok(v) => v,
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "service_unavailable",
-                "stored election is invalid",
-            );
-        }
-    };
-    let rejection = |code: ValidationCode| match code {
+}
+
+fn ballot_rejection(code: ValidationCode) -> Response {
+    match code {
         ValidationCode::DuplicateNullifier => error_response(
             StatusCode::CONFLICT,
             "duplicate_nullifier",
@@ -933,14 +1129,104 @@ async fn submit_ballot(
             "ballot_invalid",
             "ballot verification failed",
         ),
+    }
+}
+
+/// Idempotent-retry / receipt-collision handling shared by both intake phases.
+/// `Some(response)` means the request is fully answered.
+fn existing_receipt_response(
+    state: &AppState,
+    id: &str,
+    receipt_id: &str,
+    env_hash: &str,
+) -> Option<Response> {
+    let existing = state
+        .storage
+        .get_ballot_by_receipt(id, receipt_id)
+        .ok()
+        .flatten()?;
+    if existing.envelope_hash_hex == env_hash {
+        let body = ReceiptBody {
+            election_id: id.to_owned(),
+            receipt_id: receipt_id.to_owned(),
+            stable_receipt: receipt_id_for(id, receipt_id, env_hash),
+            envelope_hash_hex: env_hash.to_owned(),
+            nullifier_hex: hex_encode(&existing.nullifier),
+            status: "accepted",
+            replay: true,
+            seq: existing.seq,
+        };
+        return Some(
+            (
+                StatusCode::OK,
+                [(
+                    HeaderName::from_static("cache-control"),
+                    "private, no-store",
+                )],
+                Json(body),
+            )
+                .into_response(),
+        );
+    }
+    Some(error_response(
+        StatusCode::CONFLICT,
+        "duplicate_receipt",
+        "receipt id already used with a different envelope",
+    ))
+}
+
+/// Ballot intake, two phases.
+///
+/// Phase 1 (no lock): cheap state/receipt checks, then full verification of
+/// the INCOMING package alone (decode, manifest binding, payload limits,
+/// Triptych proof). This is a pure function of the stored, immutable election
+/// artifacts, so invalid or junk submissions never wait for, or hold, the
+/// process-wide ingest lock.
+///
+/// Phase 2 (`ingest_lock`, the AUDIT-01/02/03 serialization point, unchanged):
+/// the election is re-read and must still be open with the SAME manifest hash;
+/// the receipt and stored nullifiers are re-checked; the verified ledger is
+/// taken from the open-election cache only if the stored ballot rows are
+/// byte-identical to the rows that ledger was built from (otherwise the full
+/// fail-closed batch replay runs and a corrupted stored ballot is rejected);
+/// the ballot is accepted, inserted atomically (UNIQUE nullifier/receipt), and
+/// the cache entry advanced. Any failure drops the cache entry.
+fn submit_ballot_blocking(
+    state: &AppState,
+    id: &str,
+    receipt_id: &str,
+    package: &[u8],
+) -> Response {
+    let env_hash = envelope_hash_hex(package);
+
+    // ---- Phase 1: no lock held ------------------------------------------
+    let loaded = match LoadedElection::load(state.storage.as_ref(), id) {
+        Ok(v) => v,
+        Err(r) => return r,
     };
-    // Verify the incoming package on its own first (decode, manifest binding,
-    // payload limits, Triptych proof). A request that cannot add a ballot must
-    // never cost a re-verification of every stored proof under the
-    // process-wide lock (audit AUDIT-03). The check order and error codes are
-    // those of `ingest_approval_ballot_package_v1`.
+    if loaded.record.state != "open" {
+        return error_response(
+            StatusCode::CONFLICT,
+            "election_closed",
+            "election is not open for ballots",
+        );
+    }
+    if let Some(response) = existing_receipt_response(state, id, receipt_id, &env_hash) {
+        return response;
+    }
+    let p = Blake3HashProviderV1;
+    let verifier = match build_tari_triptych_verifier_from_registry_v1(&loaded.registry, &p) {
+        Ok(v) => v,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "service_unavailable",
+                "stored election is invalid",
+            );
+        }
+    };
     let incoming = match verify_approval_ballot_packages_batch_v1(
-        &[package.as_slice()],
+        &[package],
         &loaded.manifest,
         &loaded.candidates,
         &p,
@@ -949,20 +1235,37 @@ async fn submit_ballot(
     .pop()
     {
         Some(Ok(verified)) => verified,
-        Some(Err(e)) => return rejection(e.code()),
-        None => return rejection(ValidationCode::InvalidData),
+        Some(Err(e)) => return ballot_rejection(e.code()),
+        None => return ballot_rejection(ValidationCode::InvalidData),
     };
-    // A proof-authenticated nullifier that is already stored is a re-vote:
-    // reject it from the stored rows without any cryptographic replay.
-    match state.storage.list_ballots(&id) {
-        Ok(stored) => {
-            if stored
-                .iter()
-                .any(|b| b.nullifier.as_slice() == incoming.nullifier().as_bytes())
-            {
-                return rejection(ValidationCode::DuplicateNullifier);
-            }
-        }
+
+    // ---- Phase 2: serialized state change ---------------------------------
+    let _guard = state.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let current = match LoadedElection::load(state.storage.as_ref(), id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if current.record.state != "open" {
+        return error_response(
+            StatusCode::CONFLICT,
+            "election_closed",
+            "election is not open for ballots",
+        );
+    }
+    if current.manifest_hash_hex != loaded.manifest_hash_hex {
+        // The election the proof was verified against is no longer the stored
+        // one. Never accept a ballot verified against a different election.
+        return error_response(
+            StatusCode::CONFLICT,
+            "election_changed",
+            "election changed during ballot intake",
+        );
+    }
+    if let Some(response) = existing_receipt_response(state, id, receipt_id, &env_hash) {
+        return response;
+    }
+    let stored = match state.storage.list_ballots(id) {
+        Ok(v) => v,
         Err(_) => {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -970,16 +1273,36 @@ async fn submit_ballot(
                 "storage unavailable",
             );
         }
+    };
+    // A proof-authenticated nullifier that is already stored is a re-vote:
+    // reject it from the stored rows without any cryptographic replay.
+    if stored
+        .iter()
+        .any(|b| b.nullifier.as_slice() == incoming.nullifier().as_bytes())
+    {
+        return ballot_rejection(ValidationCode::DuplicateNullifier);
     }
-    // Only a new, valid ballot pays for the full fail-closed replay of the
-    // stored ledger before it is appended.
-    let (mut ledger, existing_ballots) = match loaded.replay_ledger(state.storage.as_ref()) {
+    let lifecycle = match current.open_lifecycle() {
         Ok(v) => v,
         Err(r) => return r,
     };
+    // Take the cached verified ledger OUT of the cache: on every early return
+    // below it stays out, so any anomaly forces a full replay next time.
+    let cached = state.take_open_ledger(id);
+    let mut ledger = match cached {
+        Some(entry)
+            if entry.manifest_hash_hex == current.manifest_hash_hex && entry.ballots == stored =>
+        {
+            entry.ledger
+        }
+        _ => match current.replay_ballots(&stored) {
+            Ok(v) => v,
+            Err(r) => return r,
+        },
+    };
     let before = ledger.len();
     if let Err(e) = ledger.accept_verified(&lifecycle, incoming) {
-        return rejection(e.code());
+        return ballot_rejection(e.code());
     }
     if ledger.len() != before + 1 {
         return error_response(
@@ -993,16 +1316,16 @@ async fn submit_ballot(
         .last()
         .map(|b| b.verified_nullifier().as_bytes().to_vec())
         .unwrap_or_default();
-    let seq = (existing_ballots.len() + 1) as u64;
+    let seq = (stored.len() + 1) as u64;
     let record = storage::BallotRecord {
-        election_id: id.clone(),
-        receipt_id: req.receipt_id.clone(),
-        package_cbor: package.clone(),
+        election_id: id.to_owned(),
+        receipt_id: receipt_id.to_owned(),
+        package_cbor: package.to_vec(),
         envelope_hash_hex: env_hash.clone(),
         nullifier: nullifier.clone(),
         seq,
     };
-    match state.storage.insert_ballot(record) {
+    match state.storage.insert_ballot(record.clone()) {
         Ok(()) => {}
         Err(storage::StorageError::DuplicateNullifier) => {
             return error_response(
@@ -1026,10 +1349,21 @@ async fn submit_ballot(
             );
         }
     }
+    // Committed: advance the cached verified ledger to the new stored state.
+    let mut advanced = stored;
+    advanced.push(record);
+    state.put_open_ledger(
+        id,
+        OpenLedgerEntry {
+            manifest_hash_hex: current.manifest_hash_hex.clone(),
+            ledger,
+            ballots: advanced,
+        },
+    );
     let body = ReceiptBody {
-        election_id: id.clone(),
-        receipt_id: req.receipt_id.clone(),
-        stable_receipt: receipt_id_for(&id, &req.receipt_id, &env_hash),
+        election_id: id.to_owned(),
+        receipt_id: receipt_id.to_owned(),
+        stable_receipt: receipt_id_for(id, receipt_id, &env_hash),
         envelope_hash_hex: env_hash,
         nullifier_hex: hex_encode(&nullifier),
         status: "accepted",
@@ -5409,6 +5743,10 @@ fn public_router_with_state(state: Arc<AppState>) -> Router {
             get(organizer_get_archive),
         )
         .with_state(state.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            client_rate_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(state, origin_token_middleware))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn(logging_middleware))

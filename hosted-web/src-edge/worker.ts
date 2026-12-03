@@ -20,7 +20,7 @@
  * credential, or admin token ever touches this Worker.
  *  */
 
-import { buildUpstreamHeaders, isAdminPath } from "./headers.mjs";
+import { CLIENT_BUCKET_HEADER, buildUpstreamHeaders, clientBucketId, isAdminPath } from "./headers.mjs";
 
 const UNIVERSE_ORIGIN = "https://universe.tari.mw";
 const DAPP_DOCUMENT_PATHS = new Set([
@@ -113,6 +113,10 @@ async function proxyApi(request: Request, env: Env, url: URL): Promise<Response>
   const origin = env.STAGING_ORIGIN.replace(/\/$/, "");
   const target = `${origin}${url.pathname}${url.search}`;
   const headers = buildUpstreamHeaders(request.headers, env.ORIGIN_TOKEN);
+  // Per-client rate-limit pseudonym (AUDIT-04). Read BEFORE the address
+  // headers were stripped above, from the request as Cloudflare saw it.
+  const bucket = await clientBucketId(request.headers.get("cf-connecting-ip"), env.ORIGIN_TOKEN);
+  if (bucket) headers.set(CLIENT_BUCKET_HEADER, bucket);
   const method = request.method.toUpperCase();
   const init: RequestInit = { method, headers };
   if (method !== "GET" && method !== "HEAD") {

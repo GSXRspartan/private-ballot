@@ -15,6 +15,70 @@
 export const ORIGIN_TOKEN_HEADER = "x-private-ballot-origin";
 export const ADMIN_TOKEN_HEADER = "x-admin-token";
 export const ORGANIZER_TOKEN_HEADER = "x-private-ballot-organizer";
+/** Opaque per-client rate-limit id injected by the Worker (never a raw IP). */
+export const CLIENT_BUCKET_HEADER = "x-private-ballot-client";
+
+/** Client-address headers that must never reach the origin. */
+const CLIENT_ADDRESS_HEADERS = [
+  "cf-connecting-ip",
+  "cf-connecting-ipv6",
+  "true-client-ip",
+  "x-forwarded-for",
+  "x-real-ip",
+  "forwarded",
+];
+
+/**
+ * Normalizes a Cloudflare-observed client address into a bucket subject:
+ * IPv4 as-is, IPv4-mapped IPv6 as IPv4, other IPv6 collapsed to its /64 so one
+ * subscriber cannot mint unlimited buckets by rotating interface ids.
+ * Returns null for anything unparseable (caller then falls back to the
+ * backend's election-wide limit, which is never unlimited).
+ */
+export function normalizeClientAddress(raw) {
+  if (typeof raw !== "string") return null;
+  const ip = raw.trim().toLowerCase();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    return ip.split(".").every((o) => Number(o) <= 255) ? `v4:${ip}` : null;
+  }
+  if (!/^[0-9a-f:.]+$/.test(ip) || !ip.includes(":")) return null;
+  const mapped = /^(?:0{0,4}:){2,5}ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
+  if (mapped) return normalizeClientAddress(mapped[1]);
+  if (ip.includes(".") || (ip.match(/::/g) ?? []).length > 1) return null;
+  let groups;
+  if (ip.includes("::")) {
+    const [head, tail] = ip.split("::");
+    const h = head === "" ? [] : head.split(":");
+    const t = tail === "" ? [] : tail.split(":");
+    if (h.length + t.length > 7) return null;
+    groups = [...h, ...Array(8 - h.length - t.length).fill("0"), ...t];
+  } else {
+    groups = ip.split(":");
+  }
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return `v6:${groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}`;
+}
+
+/**
+ * Keyed, domain-separated hash of the client address: 32 lowercase hex chars
+ * (128 bits) of HMAC-SHA256 under a key derived from the origin token. The
+ * origin learns a stable pseudonym for rate limiting, not the address, and
+ * cannot invert it without the Worker secret. Returns null when no origin
+ * token is configured or the address is unusable.
+ */
+export async function clientBucketId(rawAddress, originToken) {
+  if (!originToken) return null;
+  const subject = normalizeClientAddress(rawAddress);
+  if (!subject) return null;
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.digest(
+    "SHA-256",
+    enc.encode(`private-ballot/client-bucket/v1\u0000${originToken}`),
+  );
+  const key = await crypto.subtle.importKey("raw", keyMaterial, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(subject)));
+  return Array.from(mac.slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 /** Global admin plane paths are blocked at the edge, before the backend.
  *
@@ -42,6 +106,8 @@ export function buildUpstreamHeaders(requestHeaders, originToken) {
   const headers = new Headers(requestHeaders);
   headers.delete(ORIGIN_TOKEN_HEADER);
   headers.delete(ADMIN_TOKEN_HEADER);
+  headers.delete(CLIENT_BUCKET_HEADER);
+  for (const name of CLIENT_ADDRESS_HEADERS) headers.delete(name);
   if (originToken) {
     headers.set(ORIGIN_TOKEN_HEADER, originToken);
   }

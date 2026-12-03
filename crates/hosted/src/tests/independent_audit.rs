@@ -225,18 +225,20 @@ type Hook = Box<dyn FnOnce() + Send>;
 /// Delegating storage that runs a one-shot hook immediately before
 /// `put_frozen_registry`, i.e. after the freeze handler has read the enrolled
 /// credential list. The hook models a second request thread.
-struct FreezeHookStorage {
-    inner: InMemoryStorage,
+pub(super) struct FreezeHookStorage {
+    pub(super) inner: InMemoryStorage,
     hook: Mutex<Option<Hook>>,
+    pub(super) receipt_hook: Mutex<Option<Hook>>,
     fail_scrub_once: std::sync::atomic::AtomicBool,
-    tamper_first_ballot: std::sync::atomic::AtomicBool,
+    pub(super) tamper_first_ballot: std::sync::atomic::AtomicBool,
 }
 
 impl FreezeHookStorage {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             inner: InMemoryStorage::new(),
             hook: Mutex::new(None),
+            receipt_hook: Mutex::new(None),
             fail_scrub_once: std::sync::atomic::AtomicBool::new(false),
             tamper_first_ballot: std::sync::atomic::AtomicBool::new(false),
         }
@@ -291,7 +293,16 @@ impl HostedStorage for FreezeHookStorage {
         election_id: &str,
         receipt_id: &str,
     ) -> Result<Option<BallotRecord>, StorageError> {
-        self.inner.get_ballot_by_receipt(election_id, receipt_id)
+        let result = self.inner.get_ballot_by_receipt(election_id, receipt_id);
+        let hook = self
+            .receipt_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        result
     }
     fn insert_ballot(&self, record: BallotRecord) -> Result<(), StorageError> {
         self.inner.insert_ballot(record)
