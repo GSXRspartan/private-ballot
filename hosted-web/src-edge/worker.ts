@@ -113,8 +113,11 @@ async function proxyApi(request: Request, env: Env, url: URL): Promise<Response>
   const origin = env.STAGING_ORIGIN.replace(/\/$/, "");
   const target = `${origin}${url.pathname}${url.search}`;
   const headers = buildUpstreamHeaders(request.headers, env.ORIGIN_TOKEN);
-  // Per-client rate-limit pseudonym (AUDIT-04). Read BEFORE the address
-  // headers were stripped above, from the request as Cloudflare saw it.
+  // Per-client rate-limit pseudonym (AUDIT-04): keyed by ORIGIN_TOKEN, so the
+  // origin (which holds it) can invert it by brute force; stable across
+  // elections; shared by everyone behind one address. See headers.mjs. Read
+  // from the request as Cloudflare saw it (the raw address headers are
+  // stripped from the upstream request).
   const bucket = await clientBucketId(request.headers.get("cf-connecting-ip"), env.ORIGIN_TOKEN);
   if (bucket) headers.set(CLIENT_BUCKET_HEADER, bucket);
   const method = request.method.toUpperCase();

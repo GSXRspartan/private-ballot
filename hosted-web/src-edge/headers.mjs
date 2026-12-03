@@ -56,15 +56,33 @@ export function normalizeClientAddress(raw) {
     groups = ip.split(":");
   }
   if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  // IPv4-mapped written in hex (::ffff:cb00:7107) is the same host as the
+  // dotted form; without this every such address would share the ::/64 bucket.
+  if (groups.slice(0, 5).every((g) => Number.parseInt(g, 16) === 0) && Number.parseInt(groups[5], 16) === 0xffff) {
+    const hi = Number.parseInt(groups[6], 16);
+    const lo = Number.parseInt(groups[7], 16);
+    return `v4:${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  }
   return `v6:${groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}`;
 }
 
 /**
  * Keyed, domain-separated hash of the client address: 32 lowercase hex chars
- * (128 bits) of HMAC-SHA256 under a key derived from the origin token. The
- * origin learns a stable pseudonym for rate limiting, not the address, and
- * cannot invert it without the Worker secret. Returns null when no origin
- * token is configured or the address is unusable.
+ * (128 bits) of HMAC-SHA256 under a key derived from the origin token.
+ *
+ * This is a PSEUDONYM for rate limiting. It is NOT anonymous and NOT unlinkable:
+ *  - The origin holds the same ORIGIN_TOKEN, hence the same key. Anyone with the
+ *    token can recompute the id for any address, and the IPv4 space is only
+ *    2^32 addresses, so an observed id can be inverted offline by exhaustive
+ *    search (a /24 in milliseconds). IPv6 /64 prefixes are structured and also
+ *    searchable in practice. Only parties WITHOUT the token are kept out.
+ *  - The id is stable: the same client gets the same id in every election and
+ *    across requests, so it links that client's requests wherever it is seen.
+ *  - Clients behind one address (NAT, campus, mobile carrier) share one id and
+ *    therefore one rate-limit bucket per route class.
+ * The backend keeps it in memory only (never logged or persisted). Rotating
+ * ORIGIN_TOKEN changes every id. Returns null when no origin token is
+ * configured or the address is unusable.
  */
 export async function clientBucketId(rawAddress, originToken) {
   if (!originToken) return null;

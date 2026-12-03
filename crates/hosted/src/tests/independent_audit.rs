@@ -231,6 +231,10 @@ pub(super) struct FreezeHookStorage {
     pub(super) receipt_hook: Mutex<Option<Hook>>,
     fail_scrub_once: std::sync::atomic::AtomicBool,
     pub(super) tamper_first_ballot: std::sync::atomic::AtomicBool,
+    /// Independent-review fault injection (test only).
+    pub(super) election_swap: Mutex<Option<ElectionRecord>>,
+    pub(super) fail_next_insert: std::sync::atomic::AtomicBool,
+    pub(super) insert_hook: Mutex<Option<Hook>>,
 }
 
 impl FreezeHookStorage {
@@ -241,6 +245,9 @@ impl FreezeHookStorage {
             receipt_hook: Mutex::new(None),
             fail_scrub_once: std::sync::atomic::AtomicBool::new(false),
             tamper_first_ballot: std::sync::atomic::AtomicBool::new(false),
+            election_swap: Mutex::new(None),
+            fail_next_insert: std::sync::atomic::AtomicBool::new(false),
+            insert_hook: Mutex::new(None),
         }
     }
     fn set_hook(&self, hook: Hook) {
@@ -259,6 +266,14 @@ impl HostedStorage for FreezeHookStorage {
         self.inner.put_election(record)
     }
     fn get_election(&self, id: &str) -> Result<Option<ElectionRecord>, StorageError> {
+        if let Some(swapped) = self
+            .election_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(Some(swapped));
+        }
         self.inner.get_election(id)
     }
     fn set_election_state(&self, id: &str, from: &str, to: &str) -> Result<bool, StorageError> {
@@ -305,6 +320,20 @@ impl HostedStorage for FreezeHookStorage {
         result
     }
     fn insert_ballot(&self, record: BallotRecord) -> Result<(), StorageError> {
+        let hook = self
+            .insert_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if self
+            .fail_next_insert
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StorageError::Db);
+        }
         self.inner.insert_ballot(record)
     }
     fn list_ballots(&self, election_id: &str) -> Result<Vec<BallotRecord>, StorageError> {

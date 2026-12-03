@@ -81,8 +81,13 @@ struct Fixture {
 }
 
 fn fixture_with(election_id_str: &str, revision: &str) -> Fixture {
+    fixture_ring(election_id_str, revision, 3)
+}
+
+/// Same synthetic election with a ring of `ring_size` voters (scalars 1..=ring_size).
+fn fixture_ring(election_id_str: &str, revision: &str, ring_size: u64) -> Fixture {
     let p = Blake3HashProviderV1;
-    let mut keys = vec![point_bytes(1), point_bytes(2), point_bytes(3)];
+    let mut keys: Vec<[u8; 32]> = (1..=ring_size).map(point_bytes).collect();
     keys.sort_unstable();
     let mut w = CanonicalCborWriter::new();
     assert!(w.write_array_len(keys.len()).is_ok());
@@ -7674,5 +7679,7 @@ async fn finalized_results_reads_are_rate_limited_and_served_from_cache() {
     .await;
     assert_eq!(sa, axum::http::StatusCode::OK, "{ta}");
 }
+mod cache_eviction;
 mod independent_audit;
+mod independent_review;
 mod intake_optimization;
