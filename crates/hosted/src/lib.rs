@@ -36,7 +36,7 @@
 //! the token is never in browser JavaScript. Unset token = local dev, no
 //! header check.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -449,10 +449,18 @@ pub const RATE_MAP_MAX_ENTRIES: usize = 4096;
 /// ledger stays valid until the election row itself changes (guarded by the
 /// stored manifest hash on every hit).
 pub const LEDGER_CACHE_MAX_ELECTIONS: usize = 16;
-/// Header the Cloudflare Worker injects with an opaque, keyed hash of the
-/// connecting client address (never the address itself). Honoured ONLY when an
-/// origin token is configured and was just verified, so a direct caller of the
-/// origin cannot choose its own bucket.
+/// Byte budget (stored ballot package bytes; the in-memory ledger is about the
+/// same size again) of each ledger cache. Least-recently-used entries are
+/// evicted first; an election larger than the whole budget is never cached and
+/// simply takes the uncached path.
+pub const LEDGER_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Header the Cloudflare Worker injects with a keyed hash (pseudonym) of the
+/// connecting client address; the raw address is not forwarded. It is NOT
+/// anonymous or unlinkable: the key derives from the origin token that this
+/// service also holds, IPv4 has a small search space, the value is stable across
+/// elections, and clients behind one address share it. Kept in memory only.
+/// Honoured ONLY when an origin token is configured and was just verified, so a
+/// direct caller of the origin cannot choose its own bucket.
 pub const CLIENT_BUCKET_HEADER: &str = "x-private-ballot-client";
 /// Hard cap on distinct per-client buckets (bounded memory under address churn).
 pub const CLIENT_RATE_MAP_MAX_ENTRIES: usize = 16_384;
@@ -464,18 +472,150 @@ pub const ELECTION_CEILING_MULTIPLIER: u32 = 16;
 /// Stored ballots verified together per shared batch during replay.
 const REPLAY_BATCH_SIZE: usize = 16;
 
+/// Bounded least-recently-used cache keyed by election id. Eviction removes
+/// exactly one least-recently-used entry (never the whole map), and the sum of
+/// entry sizes is capped, so memory is bounded by `max_bytes` no matter how
+/// many elections an adversary cycles through. Linear scans are fine: the entry
+/// count is at most `LEDGER_CACHE_MAX_ELECTIONS`.
+pub struct LruCache<V> {
+    map: HashMap<String, LruSlot<V>>,
+    /// Keys whose entry is currently checked out via `take_pinned` (see there).
+    pinned: HashSet<String>,
+    tick: u64,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+struct LruSlot<V> {
+    tick: u64,
+    bytes: usize,
+    value: V,
+}
+impl<V> LruCache<V> {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            pinned: HashSet::new(),
+            tick: 0,
+            bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+    pub fn total_bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+    /// Reads without refreshing recency.
+    pub fn peek(&self, key: &str) -> Option<&V> {
+        self.map.get(key).map(|slot| &slot.value)
+    }
+    /// Reads and marks the entry most recently used.
+    pub fn get(&mut self, key: &str) -> Option<&V> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.map.get_mut(key).map(|slot| {
+            slot.tick = tick;
+            &slot.value
+        })
+    }
+    pub fn take(&mut self, key: &str) -> Option<V> {
+        let slot = self.map.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(slot.bytes);
+        Some(slot.value)
+    }
+    pub fn remove(&mut self, key: &str) {
+        let _ = self.take(key);
+    }
+    /// Like `take`, but also marks the key as checked out until `unpin`, so a
+    /// concurrent observer can tell "absent because it is being advanced right
+    /// now" from "absent because it was evicted".
+    pub fn take_pinned(&mut self, key: &str) -> Option<V> {
+        self.pinned.insert(key.to_owned());
+        self.take(key)
+    }
+    pub fn unpin(&mut self, key: &str) {
+        self.pinned.remove(key);
+    }
+    /// Present, or checked out by an in-progress commit.
+    pub fn is_resident_or_pinned(&self, key: &str) -> bool {
+        self.map.contains_key(key) || self.pinned.contains(key)
+    }
+    /// Inserts (replacing any entry for `key`) as most recently used, evicting
+    /// least-recently-used entries until the entry and byte caps hold. Returns
+    /// false (and caches nothing) when the entry alone exceeds the byte budget.
+    pub fn insert(&mut self, key: &str, value: V, bytes: usize) -> bool {
+        self.remove(key);
+        if bytes > self.max_bytes {
+            return false;
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= self.max_entries
+                || self.bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(_, slot)| slot.tick)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => self.remove(&k),
+                None => break,
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.map.insert(
+            key.to_owned(),
+            LruSlot {
+                tick: self.tick,
+                bytes,
+                value,
+            },
+        );
+        true
+    }
+}
+
+fn ballots_bytes(ballots: &[storage::BallotRecord]) -> usize {
+    ballots
+        .iter()
+        .map(|b| b.package_cbor.len() + b.nullifier.len() + b.receipt_id.len() + 64)
+        .sum()
+}
+
+/// Intake cache counters (diagnostics and tests; no protocol effect).
+#[derive(Default)]
+pub struct IntakeStats {
+    /// Phase 2 used the verified ledger from the open-election cache.
+    pub cache_hits: std::sync::atomic::AtomicU64,
+    /// Phase 2 had to replay every stored ballot while holding `ingest_lock`.
+    pub replays_under_lock: std::sync::atomic::AtomicU64,
+    /// Ledgers rebuilt in phase 1, outside `ingest_lock`, after an eviction.
+    pub prewarms: std::sync::atomic::AtomicU64,
+}
+
 pub struct AppState {
     pub config: HostedConfig,
     pub storage: Arc<dyn HostedStorage>,
     pub ingest_lock: Mutex<()>,
     pub rate: Mutex<HashMap<(String, String), (u64, u32)>>,
     pub verified_ledger_cache:
-        Mutex<HashMap<String, (String, BallotAcceptanceLedger, Vec<storage::BallotRecord>)>>,
+        Mutex<LruCache<(String, BallotAcceptanceLedger, Vec<storage::BallotRecord>)>>,
+    pub intake_stats: IntakeStats,
     /// Verified ledgers of OPEN elections, advanced after each committed
     /// ballot. Only ever consulted under `ingest_lock`, and only trusted when
     /// the stored ballot rows still equal, byte for byte, the rows the ledger
     /// was verified from.
-    open_ledger_cache: Mutex<HashMap<String, OpenLedgerEntry>>,
+    open_ledger_cache: Mutex<LruCache<OpenLedgerEntry>>,
     /// Per-(client, route class) buckets for requests with a trusted client id.
     client_rate: Mutex<HashMap<(String, &'static str), (u64, u32)>>,
     /// Ballot-intake jobs currently admitted (running or waiting for the
@@ -512,6 +652,21 @@ tokio::task_local! {
     static CLIENT_ATTRIBUTED: bool;
 }
 
+/// RAII release of the in-use mark taken by `AppState::take_open_ledger`.
+struct OpenLedgerPin<'a> {
+    state: &'a AppState,
+    id: String,
+}
+impl Drop for OpenLedgerPin<'_> {
+    fn drop(&mut self) {
+        self.state
+            .open_ledger_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unpin(&self.id);
+    }
+}
+
 struct OpenLedgerEntry {
     manifest_hash_hex: String,
     ledger: BallotAcceptanceLedger,
@@ -524,8 +679,15 @@ impl AppState {
             storage,
             ingest_lock: Mutex::new(()),
             rate: Mutex::new(HashMap::new()),
-            verified_ledger_cache: Mutex::new(HashMap::new()),
-            open_ledger_cache: Mutex::new(HashMap::new()),
+            verified_ledger_cache: Mutex::new(LruCache::new(
+                LEDGER_CACHE_MAX_ELECTIONS,
+                LEDGER_CACHE_MAX_BYTES,
+            )),
+            intake_stats: IntakeStats::default(),
+            open_ledger_cache: Mutex::new(LruCache::new(
+                LEDGER_CACHE_MAX_ELECTIONS,
+                LEDGER_CACHE_MAX_BYTES,
+            )),
             client_rate: Mutex::new(HashMap::new()),
             intake_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             intake_max_inflight: default_intake_max_inflight(),
@@ -540,21 +702,81 @@ impl AppState {
         }
         Some(IntakePermit(self.intake_inflight.clone()))
     }
-    fn take_open_ledger(&self, election_id: &str) -> Option<OpenLedgerEntry> {
+    /// Checks the election's verified ledger out of the cache for the duration
+    /// of one phase 2. The returned pin keeps the election marked "in use" (so
+    /// concurrent phase-1 rebuilds are not started for an entry that is merely
+    /// being advanced) and is released on every exit path, including panic.
+    fn take_open_ledger(&self, election_id: &str) -> (Option<OpenLedgerEntry>, OpenLedgerPin<'_>) {
+        let entry = self
+            .open_ledger_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_pinned(election_id);
+        (
+            entry,
+            OpenLedgerPin {
+                state: self,
+                id: election_id.to_owned(),
+            },
+        )
+    }
+    fn put_open_ledger(&self, election_id: &str, entry: OpenLedgerEntry) {
+        let bytes = ballots_bytes(&entry.ballots).saturating_mul(2);
         self.open_ledger_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(election_id)
+            .insert(election_id, entry, bytes);
     }
-    fn put_open_ledger(&self, election_id: &str, entry: OpenLedgerEntry) {
+    /// Drops an election's open-ledger entry (close/finalize hygiene; an entry
+    /// is never trusted for a non-open election anyway).
+    fn drop_open_ledger(&self, election_id: &str) {
+        self.open_ledger_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(election_id);
+    }
+    /// Phase 1 (NO `ingest_lock`): when the election has no cached ledger (first
+    /// ballot after a restart, or after an LRU eviction), rebuild it from the
+    /// stored rows here instead of under the global lock. The entry is
+    /// untrusted until phase 2 re-compares the stored rows byte for byte, so a
+    /// ballot committed in between simply turns the later hit into the
+    /// fail-closed replay. Never overwrites an existing entry.
+    fn prewarm_open_ledger(&self, loaded: &LoadedElection) {
+        let id = loaded.record.id.as_str();
+        if self
+            .open_ledger_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_resident_or_pinned(id)
+        {
+            return;
+        }
+        let Ok(rows) = self.storage.list_ballots(id) else {
+            return;
+        };
+        let Ok(ledger) = loaded.replay_ballots(&rows) else {
+            return;
+        };
+        let bytes = ballots_bytes(&rows).saturating_mul(2);
         let mut cache = self
             .open_ledger_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= LEDGER_CACHE_MAX_ELECTIONS && !cache.contains_key(election_id) {
-            cache.clear();
+        if cache.is_resident_or_pinned(id) {
+            return;
         }
-        cache.insert(election_id.to_owned(), entry);
+        cache.insert(
+            id,
+            OpenLedgerEntry {
+                manifest_hash_hex: loaded.manifest_hash_hex.clone(),
+                ledger,
+                ballots: rows,
+            },
+            bytes,
+        );
+        self.intake_stats
+            .prewarms
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     fn check_rate(&self, election_id: &str, ip: &str) -> bool {
         let now = std::time::SystemTime::now()
@@ -725,7 +947,7 @@ fn cached_finalized_replay(
     loaded: &LoadedElection,
 ) -> Result<(BallotAcceptanceLedger, Vec<storage::BallotRecord>), Response> {
     {
-        let cache = state
+        let mut cache = state
             .verified_ledger_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -740,16 +962,15 @@ fn cached_finalized_replay(
         .verified_ledger_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= LEDGER_CACHE_MAX_ELECTIONS {
-        cache.clear();
-    }
+    let bytes = ballots_bytes(&ballots).saturating_mul(2);
     cache.insert(
-        loaded.record.id.clone(),
+        &loaded.record.id,
         (
             loaded.manifest_hash_hex.clone(),
             ledger.clone(),
             ballots.clone(),
         ),
+        bytes,
     );
     Ok((ledger, ballots))
 }
@@ -1239,6 +1460,10 @@ fn submit_ballot_blocking(
         None => return ballot_rejection(ValidationCode::InvalidData),
     };
 
+    // Rebuild an evicted/cold verified ledger BEFORE taking the global lock.
+    // Only reached by a ballot whose own proof already verified.
+    state.prewarm_open_ledger(&loaded);
+
     // ---- Phase 2: serialized state change ---------------------------------
     let _guard = state.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
     let current = match LoadedElection::load(state.storage.as_ref(), id) {
@@ -1288,17 +1513,27 @@ fn submit_ballot_blocking(
     };
     // Take the cached verified ledger OUT of the cache: on every early return
     // below it stays out, so any anomaly forces a full replay next time.
-    let cached = state.take_open_ledger(id);
+    let (cached, _open_ledger_pin) = state.take_open_ledger(id);
     let mut ledger = match cached {
         Some(entry)
             if entry.manifest_hash_hex == current.manifest_hash_hex && entry.ballots == stored =>
         {
+            state
+                .intake_stats
+                .cache_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             entry.ledger
         }
-        _ => match current.replay_ballots(&stored) {
-            Ok(v) => v,
-            Err(r) => return r,
-        },
+        _ => {
+            state
+                .intake_stats
+                .replays_under_lock
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match current.replay_ballots(&stored) {
+                Ok(v) => v,
+                Err(r) => return r,
+            }
+        }
     };
     let before = ledger.len();
     if let Err(e) = ledger.accept_verified(&lifecycle, incoming) {
@@ -3709,6 +3944,7 @@ fn do_close(state: &AppState, id: &str) -> Result<Response, Response> {
     let _guard = state.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
     match state.storage.set_election_state(id, "open", "closed") {
         Ok(true) => {
+            state.drop_open_ledger(id);
             Ok(Json(serde_json::json!({"election_id": id, "state": "closed"})).into_response())
         }
         Ok(false) => Err(error_response(
@@ -3766,9 +4002,20 @@ fn do_finalize(state: &AppState, id: &str) -> Result<Response, Response> {
     )?;
     let (_, archive_hash) = build_archive_files(&loaded, &ballots, &binding)?;
     match state.storage.set_election_state(id, "closed", "finalized") {
-        Ok(true) => Ok(Json(serde_json::json!({"election_id": id, "state": "finalized", "archive_hash_hex": archive_hash, "accepted_ballots": ballots.len()})).into_response()),
-        Ok(false) => Err(error_response(StatusCode::CONFLICT, "invalid_state", "election is not closed")),
-        Err(_) => Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "service_unavailable", "storage unavailable")),
+        Ok(true) => {
+            state.drop_open_ledger(id);
+            Ok(Json(serde_json::json!({"election_id": id, "state": "finalized", "archive_hash_hex": archive_hash, "accepted_ballots": ballots.len()})).into_response())
+        }
+        Ok(false) => Err(error_response(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "election is not closed",
+        )),
+        Err(_) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "service_unavailable",
+            "storage unavailable",
+        )),
     }
 }
 

@@ -13,7 +13,7 @@ use tari_cc_private_ballot_verifier::{
     verify_approval_ballot_packages_batch_v1,
 };
 
-fn routers_with(storage: Arc<dyn HostedStorage>) -> (TestRouters, Arc<AppState>) {
+pub(super) fn routers_with(storage: Arc<dyn HostedStorage>) -> (TestRouters, Arc<AppState>) {
     let mut config = test_config();
     config.transport_authority_root = test_transport_root();
     config.authority_signing_key = Some([42; 32]);
@@ -28,7 +28,7 @@ fn routers_with(storage: Arc<dyn HostedStorage>) -> (TestRouters, Arc<AppState>)
     )
 }
 
-async fn post(
+pub(super) async fn post(
     public: &axum::Router,
     election_id: &str,
     receipt_id: &str,
@@ -58,7 +58,7 @@ async fn post(
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn rows(storage: &dyn HostedStorage, id: &str) -> Vec<BallotRecord> {
+pub(super) fn rows(storage: &dyn HostedStorage, id: &str) -> Vec<BallotRecord> {
     storage.list_ballots(id).unwrap_or_default()
 }
 
@@ -77,9 +77,9 @@ fn ring_cbor(scalars: &[u64]) -> Vec<u8> {
         .unwrap_or_else(|_| panic!("ring cbor"))
 }
 
-type Fresh = (Arc<FreezeHookStorage>, TestRouters, Arc<AppState>, Fixture);
+pub(super) type Fresh = (Arc<FreezeHookStorage>, TestRouters, Arc<AppState>, Fixture);
 
-async fn fresh() -> Fresh {
+pub(super) async fn fresh() -> Fresh {
     let f = fixture();
     let storage = Arc::new(FreezeHookStorage::new());
     let (routers, state) = routers_with(storage.clone());
@@ -718,66 +718,86 @@ async fn rev_concurrent_voters_are_serialized_and_seq_is_gap_free() {
 }
 
 // ---------------------------------------------------------------------------
-// CACHE EVICTION AMPLIFICATION
+// MULTI-PROCESS LIMITATION (documented, deterministic)
 // ---------------------------------------------------------------------------
 
-/// `put_open_ledger` evicts with `clear()` when a 17th distinct election
-/// enters. Elections are independent tenants sharing one cache and one global
-/// ingest lock, so activity in 16 OTHER elections wipes a victim's verified
-/// ledger and the victim's next ballot pays a full cold replay under the lock.
+/// KNOWN LIMITATION (single-process deployment requirement). Two backends with
+/// independent `ingest_lock`s and caches over ONE store, different voters: while
+/// process A is inside its commit, process B commits too and both read the same
+/// stored rows, so both assign `seq = 1`. Nullifier uniqueness is unaffected and
+/// each process's cache fails closed (row comparison) afterwards, so only the
+/// ordering/`seq` numbering is degraded. If `seq` ever becomes UNIQUE in storage
+/// this test must be updated together with docs/security/MULTI_PROCESS_INTAKE_DESIGN_2026-12.md.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rev_cache_thrash_from_other_elections_forces_victim_cold_replay() {
-    let victim = fixture();
-    let storage = Arc::new(InMemoryStorage::new());
-    let (routers, state) = routers_with(storage.clone());
+async fn known_limitation_two_processes_assign_duplicate_seq_but_stay_fail_closed() {
+    let f = fixture();
+    let storage = Arc::new(FreezeHookStorage::new());
+    let (a, _state_a) = routers_with(storage.clone());
+    let (b, _state_b) = routers_with(storage.clone());
     assert_eq!(
-        import(routers.admin.clone(), &victim).await,
+        import(a.admin.clone(), &f).await,
         axum::http::StatusCode::CREATED
     );
-    for (rid, sc) in [("v1", 1u64), ("v2", 2)] {
-        let (s, b) = post(
-            &routers.public,
-            &victim.election_id,
-            rid,
-            &make_package(&victim, sc, b"candidate-a"),
-        )
-        .await;
-        assert_eq!(s, axum::http::StatusCode::CREATED, "{b}");
-    }
-    // 16 other elections, one ballot each.
-    for i in 0..16 {
-        let other = fixture_with(&format!("other-election-{i:02}"), &format!("rev-{i}"));
-        assert_eq!(
-            import(routers.admin.clone(), &other).await,
-            axum::http::StatusCode::CREATED
-        );
-        let (s, b) = post(
-            &routers.public,
-            &other.election_id,
-            "o1",
-            &make_package(&other, 1, b"candidate-a"),
-        )
-        .await;
-        assert_eq!(s, axum::http::StatusCode::CREATED, "{b}");
-    }
-    let cached = state
-        .open_ledger_cache
+    let pkg_b = make_package(&f, 2, b"candidate-b");
+    let late: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (hook_late, public_b, id) = (late.clone(), b.public.clone(), f.election_id.clone());
+    *storage
+        .insert_hook
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&victim.election_id);
-    tari_cc_private_ballot_crypto::reset_verify_invocation_count();
-    let (s, b) = post(
-        &routers.public,
-        &victim.election_id,
-        "v3",
-        &make_package(&victim, 3, b"candidate-a"),
+        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+        let h = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|_| panic!("rt"));
+            let _ = rt.block_on(post(&public_b, &id, "vb", &pkg_b));
+            let _ = tx.send(());
+        });
+        *hook_late.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(20));
+    }));
+    let (s, body) = post(
+        &a.public,
+        &f.election_id,
+        "va",
+        &make_package(&f, 1, b"candidate-a"),
     )
     .await;
-    assert_eq!(s, axum::http::StatusCode::CREATED, "{b}");
-    let after = tari_cc_private_ballot_crypto::verify_invocation_count();
-    println!(
-        "REVIEW thrash: victim entry survives 16 other elections = {cached}; verifications for victim's next ballot = {after} (warm would be 1)"
+    assert_eq!(s, axum::http::StatusCode::CREATED, "{body}");
+    if let Some(h) = late.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = h.join();
+    }
+    let seqs: Vec<u64> = rows(&storage.inner, &f.election_id)
+        .iter()
+        .map(|r| r.seq)
+        .collect();
+    println!("REVIEW two-process seqs={seqs:?}");
+    assert_eq!(seqs.len(), 2, "both voters stored (distinct nullifiers)");
+    assert_eq!(
+        seqs,
+        vec![1, 1],
+        "duplicate seq: documented multi-process limitation"
     );
-    assert!(!cached, "documented behaviour: clear() evicts the victim");
-    assert!(after > 1, "victim pays a cold replay");
+    // Each process fails closed afterwards: a third voter is accepted by either
+    // process (stale caches are rejected by the row comparison and replayed),
+    // and a re-vote is refused by both.
+    let (s, body) = post(
+        &a.public,
+        &f.election_id,
+        "vc",
+        &make_package(&f, 3, b"candidate-a"),
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::CREATED, "{body}");
+    let (s, _) = post(
+        &b.public,
+        &f.election_id,
+        "dup",
+        &make_package(&f, 1, b"candidate-b"),
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::CONFLICT);
+    assert_eq!(rows(&storage.inner, &f.election_id).len(), 3);
 }

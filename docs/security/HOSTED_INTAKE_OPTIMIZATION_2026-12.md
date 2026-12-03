@@ -22,6 +22,15 @@ the ledger from SQLite and re-verified every stored proof, one by one, under the
   byte-for-byte equal to the rows the cached ledger was verified from. Anything else (restart, modified,
   deleted, reordered or externally inserted rows, new manifest) runs the full fail-closed replay. The entry is
   taken out of the cache and only re-inserted after a successful commit, so every error path drops it.
+  **Eviction (independent review R2):** the cache is a bounded LRU (`LruCache`): at most 16 elections AND a
+  256 MiB byte budget (stored package bytes x2); adding election 17 evicts exactly one least-recently-used entry,
+  never the whole map; an election larger than the budget is simply not cached. The finalized-election cache uses
+  the same type. An evicted or restarted election is rebuilt in **phase 1, outside `ingest_lock`**, and only for a
+  ballot whose own proof already verified (`prewarm_open_ledger`); phase 2 still re-compares the stored rows
+  byte for byte, so the prewarmed entry is untrusted until then. Closing or finalizing an election drops its entry.
+  An adversary cycling more than 16 unrelated elections can still evict an *idle* election, which costs that
+  election one rebuild (CPU, N verifications, outside the lock); it can no longer force replays under the global
+  lock, and an election that keeps receiving ballots stays resident.
 * **Verification outside the lock**: the incoming proof is verified before `ingest_lock`. Inside the lock the
   election is re-read and must still be `open` with the same manifest hash; receipt and stored nullifiers are
   re-checked; the SQLite `UNIQUE(election_id, nullifier)` constraint remains the atomic backstop.
@@ -34,6 +43,15 @@ the ledger from SQLite and re-verified every stored proof, one by one, under the
 
 ## 3. AUDIT-04 changes
 
+* **The client id is a pseudonym, not anonymous and not unlinkable** (independent review R3):
+  the HMAC key derives from `ORIGIN_TOKEN`, which the origin also holds, so anyone with the token (the origin
+  operator, or an attacker who steals it) can recompute the id for any address and invert an observed id by
+  exhaustive search (IPv4 is 2^32 addresses; a /24 takes milliseconds); IPv6 /64 prefixes are structured and also
+  searchable in practice. The id is the same in every election and on every request, so it links one client's
+  requests wherever it is seen. Clients behind one address (NAT, campus, mobile carrier, an IPv6 /64) share one id
+  and therefore one bucket per route class. The backend keeps it in memory only (no log line, no database column).
+  Rotating `ORIGIN_TOKEN` changes every id. It keeps the raw address out of the origin's request path and logs; it
+  is not a privacy boundary against the origin operator.
 * Worker (`hosted-web/src-edge/headers.mjs`, `worker.ts`): injects `x-private-ballot-client` =
   first 128 bits of HMAC-SHA256(key = SHA-256("private-ballot/client-bucket/v1\0" || ORIGIN_TOKEN),
   normalized `CF-Connecting-IP`); IPv6 is grouped by /64, IPv4-mapped IPv6 as IPv4. The Worker strips every
@@ -49,6 +67,19 @@ the ledger from SQLite and re-verified every stored proof, one by one, under the
 * 429 responses now carry `Retry-After`.
 * Shared-IP voters (NAT, campus) share one bucket per route class at 120/min by default; very large shared
   networks should raise `PRIVATE_BALLOT_HOSTED_RATE_LIMIT_PER_MIN`.
+
+#### Election-scoped identifiers: assessed, not implemented
+
+Idea: HMAC(address, election id) so ids differ per election. Findings: (1) it does not help against the origin
+operator or a token thief, who can recompute and brute-force scoped ids just as easily; it only removes
+cross-election linkage for a passive observer without the token, and nothing persists these ids today.
+(2) It weakens enforcement: per-client limits are keyed per route class across the whole service, which is what
+bounds one client's total verification CPU. A scoped id would give a client a fresh bucket in every election
+(and an attacker can create or touch many elections), so aggregate per-client cost becomes unbounded except
+through per-election ceilings. Keeping a second, unscoped bucket would reintroduce the linkable id.
+(3) Routes with no election in the path (self-service organizer creation) would need an unscoped id anyway.
+Conclusion: not independently justified; the stable id stays, documented as above. Revisit only together with a
+design that removes the origin's ability to see client-address-derived values at all.
 
 ### HUMAN REQUIRED (not done here)
 
@@ -110,11 +141,14 @@ Mutation checks (each mutant failed at least one test): cache row-equality remov
 removed; origin-token gating of the client id removed; per-client limit removed; replay ignoring invalid
 stored ballots; admission permit never released.
 Not covered by a deterministic test: the phase-2 manifest-hash recheck (the manifest of an open election is
-immutable through the API); removing `ingest_lock` was not mutation-tested (the DB UNIQUE constraint and
-cache comparison would still hold the invariants; the lock is retained for AUDIT-01/02).
+immutable through the API); removing `ingest_lock` was originally not mutation-tested. The independent review showed that mutant survived every
+existing test and that the UNIQUE constraints do NOT replace the lock: without it two concurrent voters both get
+`seq = 1` (`seq` is not UNIQUE). `rev_concurrent_voters_are_serialized_and_seq_is_gap_free` now kills it.
 
 ## 6. Remaining issues
 
 AUDIT-06/07/10 (privacy architecture) are out of scope. `ingest_lock` is process-local (single-backend
-deployment assumption unchanged). Rejected-request CPU (~verifier build + one verification) is bounded by the
+deployment assumption unchanged; see `MULTI_PROCESS_INTAKE_DESIGN_2026-12.md` for what breaks with two
+processes and the proposed, not implemented, remedies). `do_close` takes `ingest_lock` so a close cannot land
+between intake's `open` check and its insert (independent review R1). Rejected-request CPU (~verifier build + one verification) is bounded by the
 rate limits and the admission cap but not removed.

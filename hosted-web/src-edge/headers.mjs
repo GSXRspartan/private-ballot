@@ -68,10 +68,21 @@ export function normalizeClientAddress(raw) {
 
 /**
  * Keyed, domain-separated hash of the client address: 32 lowercase hex chars
- * (128 bits) of HMAC-SHA256 under a key derived from the origin token. The
- * origin learns a stable pseudonym for rate limiting, not the address, and
- * cannot invert it without the Worker secret. Returns null when no origin
- * token is configured or the address is unusable.
+ * (128 bits) of HMAC-SHA256 under a key derived from the origin token.
+ *
+ * This is a PSEUDONYM for rate limiting. It is NOT anonymous and NOT unlinkable:
+ *  - The origin holds the same ORIGIN_TOKEN, hence the same key. Anyone with the
+ *    token can recompute the id for any address, and the IPv4 space is only
+ *    2^32 addresses, so an observed id can be inverted offline by exhaustive
+ *    search (a /24 in milliseconds). IPv6 /64 prefixes are structured and also
+ *    searchable in practice. Only parties WITHOUT the token are kept out.
+ *  - The id is stable: the same client gets the same id in every election and
+ *    across requests, so it links that client's requests wherever it is seen.
+ *  - Clients behind one address (NAT, campus, mobile carrier) share one id and
+ *    therefore one rate-limit bucket per route class.
+ * The backend keeps it in memory only (never logged or persisted). Rotating
+ * ORIGIN_TOKEN changes every id. Returns null when no origin token is
+ * configured or the address is unusable.
  */
 export async function clientBucketId(rawAddress, originToken) {
   if (!originToken) return null;

@@ -52,3 +52,13 @@ The author's table (this hardware is ~3x faster): 78x / 290x / 530x. The ratios 
 
 ## Hygiene
 Commit 386c844 touches 10 files: no binaries, no NUL bytes, no CRLF, no secret-like strings, no generated artifacts. rustfmt drift in `lib.rs` (34 hunks) is identical at `dbcdaf2`; no new drift. Clippy: no warnings in the hosted crate (workspace `-D warnings` fails in the unrelated `archive` crate on a newer toolchain lint, pre-existing).
+
+## Remediation status (follow-up)
+| # | Status |
+|---|--------|
+| R1 | Fixed (`do_close` under `ingest_lock`); lock ordering reviewed (ingest_lock first, storage/cache mutexes are leaves; no path takes `ingest_lock` while holding them). Close/finalize/intake interleavings covered by `rev_close_is_serialized_with_in_flight_intake` and `close_and_finalize_around_in_flight_intake`. |
+| R2 | Fixed: bounded LRU + byte budget for both ledger caches, rebuild after eviction in phase 1 outside the lock, close/finalize invalidation. See the optimization doc and `tests/cache_eviction.rs`, `tests/intake_cache_eviction_counts.rs`. |
+| R3 | Documentation corrected (headers.mjs, worker.ts, lib.rs, optimization doc) and pinned by `client-bucket-review.test.mjs`. Election-scoped ids assessed and rejected (see optimization doc). |
+| R4 | Closed by the lock test. |
+| R5 | Documented limitation + design `MULTI_PROCESS_INTAKE_DESIGN_2026-12.md`; deterministic test `known_limitation_two_processes_assign_duplicate_seq_but_stay_fail_closed`. No schema change made. |
+| R6 | Fixed with regression tests. |
